@@ -84,17 +84,49 @@ def handle(c):
                         probe = c.recv(128)
                         if not probe: return
                         c.sendall(probe)
+                if command == b"duplex-echo":
+                    c.sendall(b"OK")
+                    while True:
+                        chunk = c.recv(65536)
+                        if not chunk: return
+                        c.sendall(chunk)
                 if command == b"slow-source":
                     c.sendall(b"OK")
                     if c.recv(1) != b"G": return
-                    for _ in range(2048):
-                        c.sendall(bytes(16384))
-                        time.sleep(0.002)
+                    for i in range(192):
+                        c.sendall(bytes([(i * 31 + 7) & 0xFF]) * 65536)
                     return
                 if command == b"slow-sink":
-                    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                    import hashlib
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                     c.sendall(b"OK")
-                    time.sleep(15)
+                    time.sleep(1.8)
+                    h = hashlib.sha256()
+                    got = 0
+                    while True:
+                        chunk = c.recv(65536)
+                        if not chunk: break
+                        h.update(chunk)
+                        got += len(chunk)
+                        if got % (1024 * 1024) == 0:
+                            time.sleep(0.02)
+                    c.sendall(h.hexdigest().encode())
+                    return
+                if command == b"endless-dl":
+                    c.sendall(b"OK")
+                    block = b"D" * 65536
+                    while True:
+                        c.sendall(block)
+                        time.sleep(0.005)
+                if command == b"hash-upload":
+                    import hashlib
+                    c.sendall(b"OK")
+                    h = hashlib.sha256()
+                    while True:
+                        chunk = c.recv(65536)
+                        if not chunk: break
+                        h.update(chunk)
+                    c.sendall(h.hexdigest().encode())
                     return
             if total == len(b"keep-open") and b"".join(chunks) == b"keep-open":
                 c.sendall(b"OK")
@@ -110,7 +142,7 @@ while True:
 wait_log "$!" "$TMPDIR/target.log" "target ready"
 
 echo "[2/7] Starting kreamlink Hub on 127.0.0.1:19080..."
-"$BIN" hub -l 127.0.0.1:19080 --path /api/v1/stream --subprotocol kream.v1 --cookie legacy-test >"$TMPDIR/hub.log" 2>&1 &
+"$BIN" hub -l 127.0.0.1:19080 --subprotocol kream.v2 --cookie legacy-test >"$TMPDIR/hub.log" 2>&1 &
 HUB_PID=$!
 wait_log "$HUB_PID" "$TMPDIR/hub.log" "Hub listening"
 
@@ -118,7 +150,7 @@ echo "[3/7] Testing Layer-1 anti-probing decoy response..."
 python3 -c '
 import socket
 s = socket.create_connection(("127.0.0.1", 19080), timeout=3)
-s.sendall(b"GET /api/v1/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+s.sendall(b"GET /api/v2/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
 resp = s.makefile("rb").read().decode()
 s.close()
 assert "200 OK" in resp and "\"status\":\"ok\"" in resp, f"Unexpected probe resp: {resp}"
@@ -135,11 +167,11 @@ cases = [
     ([], None),
     (["Forwarded: proto=https", "X-Forwarded-Proto: http", "Cookie: a=b",
       "Sec-WebSocket-Protocol: other"], None),
-    (["Sec-WebSocket-Protocol: other", "Sec-WebSocket-Protocol: kream.v1"], "kream.v1"),
+    (["Sec-WebSocket-Protocol: other", "Sec-WebSocket-Protocol: kream.v2"], "kream.v2"),
 ]
 for extra, expected in cases:
     fields = [
-        "GET /api/v1/stream HTTP/1.1", "Host: localhost", "Upgrade: websocket",
+        "GET /api/v2/stream HTTP/1.1", "Host: localhost", "Upgrade: websocket",
         "Connection: keep-alive", "cOnNeCtIoN: Upgrade", "Sec-WebSocket-Version: 13",
         "Sec-WebSocket-Key: " + base64.b64encode(os.urandom(16)).decode(), *extra,
     ]
@@ -159,7 +191,7 @@ print("  -> Standard upgrade and optional subprotocol negotiation passed")
 PYUPGRADE
 
 echo "[4/7] Starting Receiver (permanent port holder on 127.0.0.1:19122) BEFORE Sender is online..."
-KREAMLINK_CHANNEL=super-secret-chan "$BIN" recv --insecure -u ws://127.0.0.1:19080/api/v1/stream -l 127.0.0.1:19122 --wait-peer 500 >"$TMPDIR/recv.log" 2>&1 &
+KREAMLINK_CHANNEL=super-secret-chan "$BIN" recv --insecure -u ws://127.0.0.1:19080/api/v2/stream -l 127.0.0.1:19122 --wait-peer 500 >"$TMPDIR/recv.log" 2>&1 &
 RECV_PID=$!
 wait_log "$RECV_PID" "$TMPDIR/recv.log" "Receiver holding local port"
 
@@ -178,7 +210,7 @@ finally:
 '
 
 echo "[5/7] Starting Sender, testing concurrent E2EE streams + Sender disconnect/reconnect recovery..."
-env -u KREAMLINK_HUB_PASSWORD "$BIN" send -c "$TMPDIR/agent.yaml" --insecure -u ws://127.0.0.1:19080/api/v1/stream -t 127.0.0.1:19222 --subprotocol kream.v1 >"$TMPDIR/send.log" 2>&1 &
+env -u KREAMLINK_HUB_PASSWORD "$BIN" send -c "$TMPDIR/agent.yaml" --insecure -u ws://127.0.0.1:19080/api/v2/stream -t 127.0.0.1:19222 --subprotocol kream.v2 >"$TMPDIR/send.log" 2>&1 &
 SEND_PID=$!
 wait_log "$SEND_PID" "$TMPDIR/send.log" "Connected to Hub"
 wait_tunnel 19122
@@ -209,8 +241,75 @@ print("  -> 8 concurrent E2EE multiplexed streams passed!")
 
 python3 tests/test_slow_stream.py 19122 "$TMPDIR/recv.log" "$TMPDIR/send.log"
 
-echo "  -> Simulating Sender disconnect & reconnect while Receiver keeps port 19122 held..."
-kill "$SEND_PID"
+echo "  -> Testing 12 MiB simultaneous bidirectional saturation (zero full-duplex deadlock)..."
+python3 -c '
+import concurrent.futures, hashlib, os, socket
+
+SIZE = 12 * 1024 * 1024
+
+def upload_12m():
+    data = os.urandom(SIZE)
+    want = hashlib.sha256(data).hexdigest()
+    with socket.create_connection(("127.0.0.1", 19122), timeout=30) as s:
+        s.sendall(b"hash-upload")
+        assert s.recv(2) == b"OK"
+        s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+        got = b""
+        while len(got) < 64:
+            c = s.recv(64 - len(got))
+            assert c, "Upload connection truncated"
+            got += c
+        assert got.decode() == want
+
+def download_12m():
+    h = hashlib.sha256()
+    for i in range(192):
+        h.update(bytes([(i * 31 + 7) & 0xFF]) * 65536)
+    want = h.hexdigest()
+    with socket.create_connection(("127.0.0.1", 19122), timeout=30) as s:
+        s.sendall(b"slow-source")
+        assert s.recv(2) == b"OK"
+        s.sendall(b"G")
+        got_h = hashlib.sha256()
+        total = 0
+        while True:
+            c = s.recv(65536)
+            if not c: break
+            got_h.update(c)
+            total += len(c)
+        assert total == SIZE and got_h.hexdigest() == want
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    f1 = pool.submit(upload_12m)
+    f2 = pool.submit(download_12m)
+    f1.result()
+    f2.result()
+print("  -> 12 MiB simultaneous bidirectional transfer passed with zero deadlock!")
+'
+
+echo "  -> Simulating Sender disconnect mid-download (must RST, never silent EOF) & reconnect..."
+python3 - "$SEND_PID" <<'PYKILL_SEND'
+import os, signal, socket, sys
+with socket.create_connection(("127.0.0.1", 19122), timeout=5) as s:
+    s.settimeout(5)
+    s.sendall(b"endless-dl")
+    assert s.recv(2) == b"OK"
+    got = 0
+    while got < 65536:
+        chunk = s.recv(65536)
+        assert chunk
+        got += len(chunk)
+    os.kill(int(sys.argv[1]), signal.SIGTERM)
+    saw_rst = False
+    try:
+        while s.recv(65536):
+            pass
+    except ConnectionResetError:
+        saw_rst = True
+    assert saw_rst, "Sender disconnect ended download with silent EOF instead of TCP RST!"
+print("  -> Confirmed: mid-download Sender disconnect delivered TCP RST (no silent truncation)")
+PYKILL_SEND
 wait "$SEND_PID"
 
 # Port 19122 must STILL be held by Receiver!
@@ -228,7 +327,7 @@ finally:
 '
 
 # Bring Sender back online
-env -u KREAMLINK_HUB_PASSWORD "$BIN" send -c "$TMPDIR/agent.yaml" --insecure -u ws://127.0.0.1:19080/api/v1/stream -t 127.0.0.1:19222 --subprotocol kream.v1 >"$TMPDIR/send2.log" 2>&1 &
+env -u KREAMLINK_HUB_PASSWORD "$BIN" send -c "$TMPDIR/agent.yaml" --insecure -u ws://127.0.0.1:19080/api/v2/stream -t 127.0.0.1:19222 --subprotocol kream.v2 >"$TMPDIR/send2.log" 2>&1 &
 SEND2_PID=$!
 wait_log "$SEND2_PID" "$TMPDIR/send2.log" "Connected to Hub"
 wait_tunnel 19122
@@ -252,9 +351,9 @@ openssl req -x509 -newkey rsa:2048 -keyout "$TMPDIR/key.pem" -out "$TMPDIR/cert.
 TLS_HUB_PID=$!
 wait_log "$TLS_HUB_PID" "$TMPDIR/hub_tls.log" "Hub listening"
 
-SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" recv -u wss://127.0.0.1:19443/wss/stream -k tls-secret -l 127.0.0.1:19422 >"$TMPDIR/recv_tls.log" 2>&1 &
+KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" recv -u wss://127.0.0.1:19443/wss/stream -l 127.0.0.1:19422 >"$TMPDIR/recv_tls.log" 2>&1 &
 TLS_RECV_PID=$!
-SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" send -u wss://127.0.0.1:19443/wss/stream -k tls-secret -t 127.0.0.1:19222 >"$TMPDIR/send_tls.log" 2>&1 &
+KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" send -u wss://127.0.0.1:19443/wss/stream -t 127.0.0.1:19222 >"$TMPDIR/send_tls.log" 2>&1 &
 TLS_SEND_PID=$!
 wait_log "$TLS_SEND_PID" "$TMPDIR/send_tls.log" "Connected to Hub"
 wait_tunnel 19422
@@ -270,23 +369,76 @@ assert got == b"ECHO:wss-tls-e2ee-works", f"Got: {got}"
 print("  -> WSS (TLS) + E2EE tunnel passed!")
 '
 
-# Stop the receiver with a proven live, bidirectional stream and require clean exit.
+# Both directions share one TCP stream. EOF must follow all echoed bytes.
+python3 - <<'PYDUPLEX'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib, os, socket
+
+payload = os.urandom(12 * 1024 * 1024)
+def upload(sock):
+    sock.sendall(payload)
+    sock.shutdown(socket.SHUT_WR)
+
+with socket.create_connection(("127.0.0.1", 19422), timeout=30) as s:
+    s.sendall(b"duplex-echo")
+    with s.makefile("rb") as reader, ThreadPoolExecutor(max_workers=1) as pool:
+        assert reader.read(2) == b"OK"
+        writer = pool.submit(upload, s)
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = reader.read(65536)
+            if not chunk: break
+            digest.update(chunk)
+            total += len(chunk)
+        writer.result()
+        assert total == len(payload) and digest.digest() == hashlib.sha256(payload).digest()
+print("  -> Single-stream WSS duplex echo passed (12 MiB each way, SHA-256 and EOF)")
+PYDUPLEX
+
+# Stop the receiver with a proven live, bidirectional stream and require TCP RST + clean exit.
 python3 - "$TLS_RECV_PID" <<'PYSTOP'
 import os, signal, socket, sys
 with socket.create_connection(("127.0.0.1", 19422), timeout=5) as s:
+    s.settimeout(5)
     s.sendall(b"keep-open")
-    with s.makefile("rb") as reader:
-        assert reader.read(2) == b"OK"
-        os.kill(int(sys.argv[1]), signal.SIGTERM)
-        assert reader.read(1) == b""
+    assert s.recv(2) == b"OK"
+    os.kill(int(sys.argv[1]), signal.SIGTERM)
+    saw_rst = False
+    try:
+        while s.recv(65536):
+            pass
+    except ConnectionResetError:
+        saw_rst = True
+    assert saw_rst, "Mid-stream shutdown ended with silent EOF instead of TCP RST"
 PYSTOP
 wait "$TLS_RECV_PID"
 kill "$TLS_SEND_PID" "$TLS_HUB_PID"
 wait "$TLS_SEND_PID"
 wait "$TLS_HUB_PID"
 
-echo "[6/7] Testing Hub outage + restart auto-recovery (Receiver port stays held) & 4MB backpressure..."
-kill "$HUB_PID"
+echo "[6/7] Testing Hub outage mid-download (must RST) + restart auto-recovery & 4MB integrity..."
+python3 - "$HUB_PID" <<'PYKILL_HUB'
+import os, signal, socket, sys
+with socket.create_connection(("127.0.0.1", 19122), timeout=5) as s:
+    s.settimeout(5)
+    s.sendall(b"endless-dl")
+    assert s.recv(2) == b"OK"
+    got = 0
+    while got < 65536:
+        chunk = s.recv(65536)
+        assert chunk
+        got += len(chunk)
+    os.kill(int(sys.argv[1]), signal.SIGTERM)
+    saw_rst = False
+    try:
+        while s.recv(65536):
+            pass
+    except ConnectionResetError:
+        saw_rst = True
+    assert saw_rst, "Hub outage ended download with silent EOF instead of TCP RST!"
+print("  -> Confirmed: mid-download Hub outage delivered TCP RST (no silent truncation)")
+PYKILL_HUB
 wait "$HUB_PID"
 
 # Port 19122 must STILL be held by Receiver while Hub is completely down!
@@ -304,7 +456,7 @@ finally:
 '
 
 # Restart Hub on the same address
-"$BIN" hub -l 127.0.0.1:19080 --path /api/v1/stream --subprotocol kream.v1 --cookie legacy-test >"$TMPDIR/hub2.log" 2>&1 &
+"$BIN" hub -l 127.0.0.1:19080 --path /api/v2/stream --subprotocol kream.v2 --cookie legacy-test >"$TMPDIR/hub2.log" 2>&1 &
 HUB2_PID=$!
 wait_log "$HUB2_PID" "$TMPDIR/hub2.log" "Hub listening"
 wait_tunnel 19122
@@ -332,7 +484,7 @@ print("  -> Hub restart auto-recovery + 4MB E2EE backpressure stream integrity P
 
 echo "[7/7] Testing silent blackhole / half-open TCP watchdog detection..."
 python3 -u -c '
-import base64, hashlib, socket, time
+import base64, hashlib, json, socket, time
 
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -354,15 +506,35 @@ def reply_to_registration(conn, reply):
             key = line.split(":", 1)[1].strip()
     acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
     conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode())
-    # Read subscribe text frame (ignore payload) and send ok reply
-    conn.recv(4096)
+    def exact(n):
+        data = conn.recv(n, socket.MSG_WAITALL)
+        while len(data) < n:
+            more = conn.recv(n - len(data))
+            if not more: raise EOFError("Incomplete registration")
+            data += more
+        return data
+    op, length = exact(2)
+    assert op == 0x81 and length & 0x80
+    length &= 0x7f
+    if length == 126: length = int.from_bytes(exact(2), "big")
+    assert 0 < length <= 1024
+    mask = exact(4)
+    registration = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(exact(length))))
+    assert registration["action"] == "register" and registration["version"] == 2
     conn.sendall(bytes([0x81, len(reply)]) + reply)
 
-old, _ = s.accept()
-reply_to_registration(old, b"{\"status\":\"ok\",\"peer_online\":false}")
-old.close()
+# No fallback on a legacy authenticated success, wrong version, or absent auth.
+for reply in [
+    b"{\"status\":\"ok\",\"authenticated\":true,\"peer_online\":true}",
+    b"{\"status\":\"ok\",\"version\":1,\"authenticated\":true,\"peer_online\":true}",
+    b"{\"status\":\"ok\",\"version\":2,\"peer_online\":false}",
+]:
+    old, _ = s.accept()
+    with old:
+        reply_to_registration(old, reply)
+        assert old.recv(1) == b"", "Agent accepted an incompatible Hub"
 c1, _ = s.accept()
-reply_to_registration(c1, b"{\"status\":\"ok\",\"authenticated\":true,\"peer_online\":false}")
+reply_to_registration(c1, b"{\"status\":\"ok\",\"version\":2,\"authenticated\":true,\"peer_online\":false}")
 # The authenticated connection stays silent until the watchdog reconnects.
 c2, _ = s.accept()
 c2.close()
@@ -373,11 +545,12 @@ print("  -> Confirmed: Agent detected silent blackhole via monotonic watchdog an
 BH_PID=$!
 wait_log "$BH_PID" "$TMPDIR/fixture.log" "fixture ready"
 
-"$BIN" recv --insecure -u ws://127.0.0.1:19099/api/v1/stream -k bh-test -l 127.0.0.1:19199 --heartbeat 1 >"$TMPDIR/bh_recv.log" 2>&1 &
+KREAMLINK_CHANNEL=bh-test "$BIN" recv --insecure -u ws://127.0.0.1:19099/api/v2/stream -l 127.0.0.1:19199 --heartbeat 1 >"$TMPDIR/bh_recv.log" 2>&1 &
 BH_RECV_PID=$!
 
 wait "$BH_PID"
-grep -Fq "Hub rejected registration" "$TMPDIR/bh_recv.log"
+[[ $(grep -Fc "Hub rejected registration" "$TMPDIR/bh_recv.log") -eq 3 ]]
+[[ $(grep -Fc "Connected to Hub" "$TMPDIR/bh_recv.log") -eq 1 ]]
 grep -Fq "Hub link silent" "$TMPDIR/bh_recv.log"
 kill "$BH_RECV_PID"
 wait "$BH_RECV_PID"

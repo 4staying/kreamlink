@@ -54,13 +54,19 @@ printf '%0256d' 0 > "$tmp/password"
 expect_error KREAMLINK_HUB_PASSWORD "$bin" -c "$tmp/private.yaml"
 for config in examples/*.yaml; do "$bin" -c "$config" -h 2>/dev/null; done
 
-for bad in 'hub_password: inline' 'allowed_tokens: []' 'allowed_tokens:' 'allowed_token: secret' 'heartbeat: 1s' 'insecure: perhaps'; do
+for bad in 'hub_password: inline' 'allowed_tokens: []' 'allowed_tokens:' 'allowed_token: secret' 'heartbeat: 1s' 'insecure: perhaps' \
+           'padding_max: 1025' 'local_stall_sec: -1' 'local_stall_sec: 2147484'; do
     printf '%s\n' "$bad" > "$tmp/config"
     if "$bin" -c "$tmp/config" -h 2>/dev/null; then exit 1; fi
 done
 for bad in 0 -1 9999999999999999999 12s; do
     if "$bin" --heartbeat "$bad" -h 2>/dev/null; then exit 1; fi
 done
+"$bin" --padding 1024 --local-stall 2147483 -h 2>/dev/null
+for bad in -1 2147484 1s; do
+    if "$bin" --local-stall "$bad" -h 2>/dev/null; then exit 1; fi
+done
+if "$bin" --padding 1025 -h 2>/dev/null; then exit 1; fi
 printf 'allowed_tokens:\n  - "test#channel"\n' > "$tmp/config"
 "$bin" -c "$tmp/config" -h 2>/dev/null
 

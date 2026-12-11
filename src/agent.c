@@ -9,14 +9,38 @@
 #include <time.h>
 #include <unistd.h>
 
-#define KL_AGENT_QUEUE_MAX 512
-#define KL_LOCAL_BUFFER_SIZE (1024u * 1024u)
-#define KL_LOCAL_STALL_MS 15000
+#define KL_AGENT_QUEUE_MAX      256
+#define KL_AGENT_CTRL_MAX       1024
+#define KL_LOCAL_BUFFER_SIZE    (2u * 1024u * 1024u)
+#define KL_WINDOW_THRESH_MIN    (192u * 1024u)
+#define KL_WINDOW_THRESH_MAX    (512u * 1024u)
+#define KL_DATA_CHUNK_MIN       4096u
 _Static_assert((KL_LOCAL_BUFFER_SIZE & (KL_LOCAL_BUFFER_SIZE - 1)) == 0,
                "stream ring capacity must be a power of two");
 
+static uint64_t fast_prng_next(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 2685821657736338717ULL;
+}
+
+static unsigned next_window_threshold(uint64_t *rng) {
+    unsigned span = KL_WINDOW_THRESH_MAX - KL_WINDOW_THRESH_MIN + 1u;
+    return KL_WINDOW_THRESH_MIN + (unsigned)(fast_prng_next(rng) % span);
+}
+
+static size_t next_data_chunk_cap(uint64_t *rng, int padding_max) {
+    if (padding_max <= 0) return KL_MAX_PAYLOAD;
+    size_t span = KL_MAX_PAYLOAD - KL_DATA_CHUNK_MIN + 1u;
+    return KL_DATA_CHUNK_MIN + (size_t)(fast_prng_next(rng) % span);
+}
+
 typedef struct out_frame {
     uint8_t opcode;
+    bool    is_ping;
     size_t  len;
     struct out_frame *next;
     uint8_t data[];
@@ -30,6 +54,14 @@ typedef struct kl_stream {
     atomic_bool remote_eof;
     atomic_bool closed;
     bool reset_on_close;
+    /* Per-stream flow control: remaining bytes we are permitted to send. */
+    atomic_uint send_window;
+    /* Only the WS thread spends and replenishes advertised receive credit. */
+    uint32_t recv_window;
+    /* Coalesced outgoing KL_CMD_WINDOW credit (guarded by ag->mu). */
+    uint32_t pending_window;
+    bool     window_queued;
+    struct kl_stream *win_next;
     /* Only the WS thread publishes bytes; only the stream worker consumes them.
      * Unsigned subtraction gives the occupancy even across counter wrap. */
     atomic_uint produced;
@@ -56,6 +88,17 @@ typedef struct {
     uint32_t next_stream_id;
 
     int wake_pipe[2];
+    /* Priority control queue (ping, OPEN, OPEN_OK, OPEN_FAIL, CLOSE). */
+    out_frame_t *ctrl_head;
+    out_frame_t *ctrl_tail;
+    int ctrl_count;
+    bool ping_queued;
+    /* Window queue borrows table entries under mu. Unlink before retiring a stream. */
+    kl_stream_t *win_head;
+    kl_stream_t *win_tail;
+    kl_stream_t *tx_window; /* Borrowed under mu until the current frame flushes. */
+    uint32_t tx_credit;    /* Only accessed by the WS thread. */
+    /* Ordered per-session data queue (DATA and EOF). */
     out_frame_t *q_head;
     out_frame_t *q_tail;
     int q_count;
@@ -64,6 +107,13 @@ typedef struct {
     bool listener_failed;
     int listen_fd; /* Permanent port-holding socket in RECV mode */
 } agent_t;
+
+static void reset_and_close_fd(int fd) {
+    if (fd < 0) return;
+    struct linger reset = {.l_onoff = 1, .l_linger = 0};
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+    close(fd);
+}
 
 static void wake_fd(int fd) {
     uint8_t b = 1;
@@ -76,13 +126,14 @@ static void wake_fd(int fd) {
 /* ag->mu is held. A reset wakes both pre-open and established workers. */
 static void stream_cancel_locked(agent_t *ag, kl_stream_t *s, bool reset) {
     s->reset_on_close |= reset;
-    s->closed = true;
+    atomic_store_explicit(&s->closed, true, memory_order_release);
     pthread_cond_broadcast(&s->open_cv);
     pthread_cond_broadcast(&ag->q_cv);
     wake_fd(s->wake_pipe[1]);
 }
 
 /* Enqueue frame with true backpressure (never silently drops bytes mid-stream).
+ * Control commands use the priority control queue; DATA/EOF preserve FIFO order.
  * Returns 0 on success, -1 if disconnected or stopped. */
 static int agent_send_mux(agent_t *ag, kl_stream_t *stream, uint8_t cmd, uint32_t sid,
                           const uint8_t *data, size_t len) {
@@ -93,25 +144,42 @@ static int agent_send_mux(agent_t *ag, kl_stream_t *stream, uint8_t cmd, uint32_
         f = malloc(sizeof(*f) + (size_t)n);
         if (f) {
             f->opcode = WS_OP_BINARY;
+            f->is_ping = false;
             f->len = (size_t)n;
             f->next = NULL;
             memcpy(f->data, sealed, f->len);
         }
     }
 
+    bool is_ctrl = (cmd != KL_CMD_DATA && cmd != KL_CMD_EOF);
+
     pthread_mutex_lock(&ag->mu);
-    while (f && cmd == KL_CMD_DATA && ag->q_count >= KL_AGENT_QUEUE_MAX &&
-           ag->ws_connected && !ag->session_failed && !stream->closed && !kl_stop_requested) {
-        pthread_cond_wait(&ag->q_cv, &ag->mu);
+    if (!is_ctrl) {
+        while (f && ag->q_count >= KL_AGENT_QUEUE_MAX &&
+               ag->ws_connected && !ag->session_failed &&
+               !(stream && atomic_load_explicit(&stream->closed, memory_order_acquire)) &&
+               !kl_stop_requested) {
+            pthread_cond_wait(&ag->q_cv, &ag->mu);
+        }
     }
-    if (!ag->ws_connected || ag->session_failed || (stream && stream->closed) || kl_stop_requested) {
+    /* Always commit local reset on CLOSE even if the session is already tearing down. */
+    if (cmd == KL_CMD_CLOSE && stream) {
+        bool already_closed = atomic_load_explicit(&stream->closed, memory_order_acquire);
+        stream_cancel_locked(ag, stream, true);
+        if (already_closed || !ag->ws_connected || ag->session_failed || kl_stop_requested) {
+            pthread_mutex_unlock(&ag->mu);
+            free(f);
+            return -1;
+        }
+    } else if (!ag->ws_connected || ag->session_failed ||
+               (stream && atomic_load_explicit(&stream->closed, memory_order_acquire)) ||
+               kl_stop_requested) {
         pthread_mutex_unlock(&ag->mu);
         free(f);
         return -1;
     }
-    /* Commit CLOSE and exclude subsequent local DATA in the same critical section. */
-    if (cmd == KL_CMD_CLOSE) stream_cancel_locked(ag, stream, true);
-    if (!f || ag->q_count >= KL_AGENT_QUEUE_MAX + KL_MAX_WORKERS) {
+
+    if (!f || (is_ctrl && ag->ctrl_count >= KL_AGENT_CTRL_MAX)) {
         ag->session_failed = true;
         pthread_cond_broadcast(&ag->q_cv);
         pthread_mutex_unlock(&ag->mu);
@@ -119,10 +187,76 @@ static int agent_send_mux(agent_t *ag, kl_stream_t *stream, uint8_t cmd, uint32_
         wake_fd(ag->wake_pipe[1]);
         return -1;
     }
-    if (ag->q_tail) ag->q_tail->next = f;
-    else ag->q_head = f;
-    ag->q_tail = f;
-    ag->q_count++;
+
+    if (is_ctrl) {
+        if (ag->ctrl_tail) ag->ctrl_tail->next = f;
+        else ag->ctrl_head = f;
+        ag->ctrl_tail = f;
+        ag->ctrl_count++;
+    } else {
+        if (ag->q_tail) ag->q_tail->next = f;
+        else ag->q_head = f;
+        ag->q_tail = f;
+        ag->q_count++;
+    }
+    pthread_mutex_unlock(&ag->mu);
+    wake_fd(ag->wake_pipe[1]);
+    return 0;
+}
+
+static int agent_send_ping(agent_t *ag, const char *ping) {
+    size_t len = strlen(ping);
+    out_frame_t *f = malloc(sizeof(*f) + len);
+    if (!f) return -1;
+    f->opcode = WS_OP_TEXT;
+    f->is_ping = true;
+    f->len = len;
+    f->next = NULL;
+    memcpy(f->data, ping, len);
+
+    pthread_mutex_lock(&ag->mu);
+    if (!ag->ws_connected || ag->session_failed || ag->ping_queued || kl_stop_requested) {
+        pthread_mutex_unlock(&ag->mu);
+        free(f);
+        return 0;
+    }
+    if (ag->ctrl_count >= KL_AGENT_CTRL_MAX) {
+        ag->session_failed = true;
+        pthread_cond_broadcast(&ag->q_cv);
+        pthread_mutex_unlock(&ag->mu);
+        free(f);
+        return -1;
+    }
+    if (ag->ctrl_tail) ag->ctrl_tail->next = f;
+    else ag->ctrl_head = f;
+    ag->ctrl_tail = f;
+    ag->ctrl_count++;
+    ag->ping_queued = true;
+    pthread_mutex_unlock(&ag->mu);
+    wake_fd(ag->wake_pipe[1]);
+    return 0;
+}
+
+static int agent_send_window(agent_t *ag, kl_stream_t *s, uint32_t delta) {
+    if (!delta) return 0;
+    pthread_mutex_lock(&ag->mu);
+    if (!ag->ws_connected || ag->session_failed ||
+        atomic_load_explicit(&s->closed, memory_order_acquire) || kl_stop_requested) {
+        pthread_mutex_unlock(&ag->mu);
+        return -1;
+    }
+    if (delta > KL_LOCAL_BUFFER_SIZE - s->pending_window) {
+        pthread_mutex_unlock(&ag->mu);
+        return -1;
+    }
+    s->pending_window += delta;
+    if (!s->window_queued) {
+        s->window_queued = true;
+        s->win_next = NULL;
+        if (ag->win_tail) ag->win_tail->win_next = s;
+        else ag->win_head = s;
+        ag->win_tail = s;
+    }
     pthread_mutex_unlock(&ag->mu);
     wake_fd(ag->wake_pipe[1]);
     return 0;
@@ -157,6 +291,8 @@ static kl_stream_t *stream_create(agent_t *ag, uint32_t id, int local_fd) {
 
     atomic_init(&s->remote_eof, false);
     atomic_init(&s->closed, false);
+    atomic_init(&s->send_window, KL_LOCAL_BUFFER_SIZE);
+    s->recv_window = KL_LOCAL_BUFFER_SIZE;
     atomic_init(&s->produced, 0);
     atomic_init(&s->consumed, 0);
     if (pipe(s->wake_pipe) != 0) goto fail;
@@ -207,11 +343,27 @@ static kl_stream_t *stream_find_ref(agent_t *ag, uint32_t id) {
     return s;
 }
 
+/* ag->mu protects both the table and this list. No queued update owns an fd. */
+static void unlink_window_locked(agent_t *ag, kl_stream_t *s) {
+    if (!s->window_queued) return;
+    kl_stream_t *prev = NULL;
+    for (kl_stream_t *it = ag->win_head; it != s; it = it->win_next)
+        prev = it;
+    if (prev) prev->win_next = s->win_next;
+    else ag->win_head = s->win_next;
+    if (ag->win_tail == s) ag->win_tail = prev;
+    s->win_next = NULL;
+    s->window_queued = false;
+    s->pending_window = 0;
+}
+
 static void stream_release(agent_t *ag, kl_stream_t *target) {
     pthread_mutex_lock(&ag->mu);
     kl_stream_t **pp = &ag->streams;
     while (*pp) {
         if (*pp == target) {
+            unlink_window_locked(ag, target);
+            if (ag->tx_window == target) ag->tx_window = NULL;
             *pp = target->next;
             target->next = NULL;
             /* The worker still pins the stream while we drop the table reference. */
@@ -227,7 +379,7 @@ static void stream_release(agent_t *ag, kl_stream_t *target) {
 static void stream_close_all(agent_t *ag) {
     pthread_mutex_lock(&ag->mu);
     for (kl_stream_t *s = ag->streams; s; s = s->next)
-        stream_cancel_locked(ag, s, false);
+        stream_cancel_locked(ag, s, true);
     pthread_mutex_unlock(&ag->mu);
 }
 
@@ -237,7 +389,8 @@ static void stream_close_all(agent_t *ag) {
 static bool queue_local_data(kl_stream_t *s, const uint8_t *data, unsigned len) {
     unsigned head = atomic_load_explicit(&s->produced, memory_order_relaxed);
     unsigned tail = atomic_load_explicit(&s->consumed, memory_order_acquire);
-    if (len > KL_LOCAL_BUFFER_SIZE - (head - tail)) return false;
+    if (len > s->recv_window || len > KL_LOCAL_BUFFER_SIZE - (head - tail)) return false;
+    s->recv_window -= len;
     if (!s->local_buf) {
         s->local_buf = malloc(KL_LOCAL_BUFFER_SIZE);
         if (!s->local_buf) return false;
@@ -253,18 +406,29 @@ static bool queue_local_data(kl_stream_t *s, const uint8_t *data, unsigned len) 
 }
 
 static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
-    bool read_eof = false, write_eof = false;
+    bool read_eof = false, write_eof = false, clean_finish = false;
+    bool saw_hangup = false;
     unsigned tail = atomic_load_explicit(&s->consumed, memory_order_relaxed);
+    unsigned consumed_unacked = 0;
+    uint64_t rng = 0;
+    if (kl_random_bytes((uint8_t *)&rng, sizeof(rng)) != 0 || rng == 0)
+        rng = ((uint64_t)kl_now_ms() << 17) ^ ((uint64_t)s->id * 0x9E3779B97F4A7C15ULL) ^ 1ULL;
+    unsigned window_thresh = next_window_threshold(&rng);
     int64_t deadline = 0;
+    int stall_ms = (ag->cfg && ag->cfg->local_stall_sec > 0)
+                 ? ag->cfg->local_stall_sec * 1000 : 0;
     uint8_t buf[KL_MAX_PAYLOAD];
 
-    while (!kl_stop_requested && !s->closed) {
+    while (!kl_stop_requested && !atomic_load_explicit(&s->closed, memory_order_acquire)) {
         /* Read EOF before head: seeing EOF must also expose all preceding DATA. */
         bool eof = atomic_load_explicit(&s->remote_eof, memory_order_acquire);
         unsigned head = atomic_load_explicit(&s->produced, memory_order_acquire);
         unsigned pending = head - tail;
         if (eof && !pending) {
-            if (read_eof) return;
+            if (read_eof) {
+                clean_finish = true;
+                break;
+            }
             if (!write_eof) {
                 if (shutdown(fd, SHUT_WR) != 0) break;
                 write_eof = true;
@@ -272,9 +436,9 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
         }
 
         int timeout = -1;
-        if (pending) {
+        if (pending && stall_ms > 0) {
             int64_t now = kl_now_ms();
-            if (!deadline) deadline = now + KL_LOCAL_STALL_MS;
+            if (!deadline) deadline = now + stall_ms;
             if (deadline <= now) {
                 KL_WARN("Stream #%u: local write stalled", s->id);
                 break;
@@ -284,9 +448,14 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
             deadline = 0;
         }
 
-        short events = (read_eof ? 0 : POLLIN) | (pending ? POLLOUT : 0);
+        unsigned send_win = atomic_load_explicit(&s->send_window, memory_order_acquire);
+        bool want_read = !read_eof && send_win > 0;
+        short events = (want_read ? POLLIN : 0) | (pending ? POLLOUT : 0);
         struct pollfd fds[] = {
-            {.fd = events ? fd : -1, .events = events},
+            /* poll reports POLLERR even with a zero event mask. Keep watching
+             * for a reset at zero credit, but avoid polling a persistent HUP
+             * until we can drain any bytes preceding a graceful FIN. */
+            {.fd = events || !saw_hangup ? fd : -1, .events = events},
             {.fd = s->wake_pipe[0], .events = POLLIN}
         };
         if (poll(fds, 2, timeout) < 0) {
@@ -295,10 +464,11 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
         }
         if (fds[1].revents & POLLIN) {
             uint8_t signals[256];
-            (void)read(s->wake_pipe[0], signals, sizeof(signals));
+            while (read(s->wake_pipe[0], signals, sizeof(signals)) > 0) {}
         }
-        if (s->closed || kl_stop_requested) return;
+        if (atomic_load_explicit(&s->closed, memory_order_acquire) || kl_stop_requested) break;
         if (fds[0].revents & (POLLNVAL | POLLERR)) break;
+        if (fds[0].revents & POLLHUP) saw_hangup = true;
         if (pending && (fds[0].revents & (POLLOUT | POLLHUP))) {
             unsigned offset = tail % KL_LOCAL_BUFFER_SIZE;
             unsigned chunk = KL_LOCAL_BUFFER_SIZE - offset;
@@ -307,24 +477,55 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
             if (n > 0) {
                 tail += (unsigned)n;
                 atomic_store_explicit(&s->consumed, tail, memory_order_release);
-                deadline = (unsigned)n == pending ? 0 : kl_now_ms() + KL_LOCAL_STALL_MS;
+                consumed_unacked += (unsigned)n;
+                deadline = ((unsigned)n == pending || stall_ms <= 0)
+                         ? 0 : kl_now_ms() + stall_ms;
+                if (!eof && consumed_unacked >= window_thresh) {
+                    if (agent_send_window(ag, s, consumed_unacked) != 0) break;
+                    consumed_unacked = 0;
+                    window_thresh = next_window_threshold(&rng);
+                }
             } else if (n == 0 || (errno != EINTR && errno != EWOULDBLOCK && errno != EAGAIN)) {
                 break;
             }
         }
-        if (!read_eof && (fds[0].revents & (POLLIN | POLLHUP))) {
-            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (want_read && (fds[0].revents & (POLLIN | POLLHUP))) {
+            size_t max_read = next_data_chunk_cap(&rng, ag->crypto.padding_max);
+            if (send_win < max_read) max_read = send_win;
+            ssize_t n = recv(fd, buf, max_read, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 break;
             }
-            read_eof = n == 0;
-            uint8_t cmd = read_eof ? KL_CMD_EOF : KL_CMD_DATA;
-            if (agent_send_mux(ag, s, cmd, s->id, buf, (size_t)n) != 0) return;
+            if (n == 0) {
+                read_eof = true;
+                if (agent_send_mux(ag, s, KL_CMD_EOF, s->id, NULL, 0) != 0) break;
+            } else {
+                size_t total = (size_t)n;
+                atomic_fetch_sub_explicit(&s->send_window, (unsigned)total, memory_order_acq_rel);
+                /* Probabilistically split medium frames (256..6144 B, covering inner TLS
+                 * handshakes and HTTP headers) into two independently padded DATA frames
+                 * so inner record lengths do not echo 1:1 on the outer TLS stream. */
+                if (ag->crypto.padding_max > 0 && total >= 256 && total <= 6144 &&
+                    (fast_prng_next(&rng) & 1ULL) == 0) {
+                    const size_t min_part = 64;
+                    size_t cut = min_part + (size_t)(fast_prng_next(&rng) % (total - 2 * min_part + 1));
+                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf, cut) != 0) break;
+                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf + cut, total - cut) != 0) break;
+                } else {
+                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf, total) != 0) break;
+                }
+            }
         }
     }
-    if (!s->closed && !kl_stop_requested)
-        agent_send_mux(ag, s, KL_CMD_CLOSE, s->id, NULL, 0);
+    if (!clean_finish) {
+        pthread_mutex_lock(&ag->mu);
+        bool already_closed = atomic_load_explicit(&s->closed, memory_order_acquire);
+        s->reset_on_close = true;
+        pthread_mutex_unlock(&ag->mu);
+        if (!already_closed && !kl_stop_requested)
+            agent_send_mux(ag, s, KL_CMD_CLOSE, s->id, NULL, 0);
+    }
 }
 
 /* ---------------- Receiver local stream worker (permanent port-holder) ---------------- */
@@ -336,7 +537,7 @@ typedef struct {
 
 static void recv_stream(agent_t *ag, int lfd) {
     if (kl_set_nonblocking(lfd, true) != 0) {
-        close(lfd);
+        reset_and_close_fd(lfd);
         return;
     }
     kl_set_tcp_nodelay(lfd);
@@ -362,7 +563,7 @@ static void recv_stream(agent_t *ag, int lfd) {
     if (!(ag->ws_connected && ag->peer_online) || kl_stop_requested) {
         pthread_mutex_unlock(&ag->mu);
         KL_WARN("Local connection closed: remote sender is offline (local port stays held)");
-        close(lfd);
+        reset_and_close_fd(lfd);
         return;
     }
 
@@ -370,13 +571,16 @@ static void recv_stream(agent_t *ag, int lfd) {
 
     kl_stream_t *s = stream_create(ag, 0, lfd);
     if (!s) {
-        close(lfd);
+        reset_and_close_fd(lfd);
         return;
     }
 
     uint32_t sid = s->id;
     KL_DEBUG("Stream #%u: opening tunnel to remote sender", sid);
     if (agent_send_mux(ag, s, KL_CMD_OPEN, sid, NULL, 0) != 0) {
+        pthread_mutex_lock(&ag->mu);
+        s->reset_on_close = true;
+        pthread_mutex_unlock(&ag->mu);
         stream_release(ag, s);
         return;
     }
@@ -440,7 +644,7 @@ static void *recv_listen_thread(void *arg) {
             }
             break;
         }
-        if (!start_worker(ag, lfd, NULL)) close(lfd);
+        if (!start_worker(ag, lfd, NULL)) reset_and_close_fd(lfd);
     }
     return NULL;
 }
@@ -456,7 +660,7 @@ static void send_stream(agent_t *ag, kl_stream_t *s) {
     }
 
     if (tfd >= 0 && kl_set_nonblocking(tfd, true) != 0) {
-        close(tfd);
+        reset_and_close_fd(tfd);
         tfd = -1;
     }
     if (tfd < 0) {
@@ -476,14 +680,19 @@ static void send_stream(agent_t *ag, kl_stream_t *s) {
     pthread_mutex_unlock(&ag->mu);
 
     if (aborted) {
-        close(tfd);
+        reset_and_close_fd(tfd);
         stream_release(ag, s);
         return;
     }
 
     KL_DEBUG("Stream #%u: connected to target %s", sid, ag->cfg->target_addr);
-    if (agent_send_mux(ag, s, KL_CMD_OPEN_OK, sid, NULL, 0) == 0)
+    if (agent_send_mux(ag, s, KL_CMD_OPEN_OK, sid, NULL, 0) == 0) {
         pump_stream(ag, s, tfd);
+    } else {
+        pthread_mutex_lock(&ag->mu);
+        s->reset_on_close = true;
+        pthread_mutex_unlock(&ag->mu);
+    }
     stream_release(ag, s);
     KL_DEBUG("Stream #%u: target connection closed", sid);
 }
@@ -500,7 +709,12 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
         return -1;
     }
 
-    if (!sid || (cmd != KL_CMD_DATA && dlen != 0)) return -1;
+    if (!sid) return -1;
+    if (cmd == KL_CMD_WINDOW) {
+        if (dlen != 4) return -1;
+    } else if (cmd != KL_CMD_DATA && dlen != 0) {
+        return -1;
+    }
 
     switch (cmd) {
         case KL_CMD_OPEN: {
@@ -535,24 +749,23 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
             stream_unref(s);
             break;
         }
-        case KL_CMD_DATA: {
+        case KL_CMD_DATA:
+        case KL_CMD_EOF: {
             kl_stream_t *s = stream_find_ref(ag, sid);
             if (!s) return 0;
             pthread_mutex_lock(&ag->mu);
             bool deliver = s->open_ok && !s->closed && !s->remote_eof;
             pthread_mutex_unlock(&ag->mu);
-            if (deliver && dlen > 0 && !queue_local_data(s, plain, (unsigned)dlen)) {
-                KL_WARN("Stream #%u: local write buffer unavailable or full", sid);
+            if (!deliver) {
+                /* Never silently discard bytes or accept a premature clean EOF. */
+                agent_send_mux(ag, s, KL_CMD_CLOSE, sid, NULL, 0);
+            } else if (cmd == KL_CMD_EOF) {
+                atomic_store_explicit(&s->remote_eof, true, memory_order_release);
+                wake_fd(s->wake_pipe[1]);
+            } else if (dlen > 0 && !queue_local_data(s, plain, (unsigned)dlen)) {
+                KL_WARN("Stream #%u: local write buffer unavailable or full, or credit exceeded", sid);
                 agent_send_mux(ag, s, KL_CMD_CLOSE, sid, NULL, 0);
             }
-            stream_unref(s);
-            break;
-        }
-        case KL_CMD_EOF: {
-            kl_stream_t *s = stream_find_ref(ag, sid);
-            if (!s) return 0;
-            atomic_store_explicit(&s->remote_eof, true, memory_order_release);
-            wake_fd(s->wake_pipe[1]);
             stream_unref(s);
             break;
         }
@@ -565,54 +778,202 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
             stream_unref(s);
             break;
         }
+        case KL_CMD_WINDOW: {
+            uint32_t delta = ((uint32_t)plain[0] << 24) |
+                             ((uint32_t)plain[1] << 16) |
+                             ((uint32_t)plain[2] << 8)  |
+                             (uint32_t)plain[3];
+            kl_stream_t *s = stream_find_ref(ag, sid);
+            if (!s) return 0;
+            unsigned cur = atomic_load_explicit(&s->send_window, memory_order_acquire);
+            if (!delta || delta > KL_LOCAL_BUFFER_SIZE || cur > KL_LOCAL_BUFFER_SIZE - delta) {
+                KL_WARN("Stream #%u: invalid window credit %u (current %u)", sid, delta, cur);
+                agent_send_mux(ag, s, KL_CMD_CLOSE, sid, NULL, 0);
+                stream_unref(s);
+                return 0;
+            }
+            atomic_fetch_add_explicit(&s->send_window, delta, memory_order_acq_rel);
+            wake_fd(s->wake_pipe[1]);
+            stream_unref(s);
+            break;
+        }
         default:
             return -1;
     }
     return 0;
 }
 
-static int flush_agent_queue(agent_t *ag, kl_ws_conn_t *conn) {
-    uint8_t drain[64];
-    while (read(ag->wake_pipe[0], drain, sizeof(drain)) > 0) {}
-
-    for (unsigned batch = 0; batch < 16; batch++) {
+/* Pop the next outbound frame in priority order: control -> coalesced WINDOW -> DATA/EOF.
+ * Returns 1 if a frame was produced into buf_out, 0 if all queues are empty, -1 on error. */
+static int agent_pop_next_frame(agent_t *ag, uint8_t *opcode_out,
+                                uint8_t *buf_out, size_t buf_cap, size_t *len_out) {
+    for (;;) {
         pthread_mutex_lock(&ag->mu);
         if (ag->session_failed) {
             pthread_mutex_unlock(&ag->mu);
             return -1;
         }
-        out_frame_t *f = ag->q_head;
-        if (f) {
+
+        if (ag->ctrl_head) {
+            out_frame_t *f = ag->ctrl_head;
+            ag->ctrl_head = f->next;
+            if (!ag->ctrl_head) ag->ctrl_tail = NULL;
+            ag->ctrl_count--;
+            if (f->is_ping) ag->ping_queued = false;
+            pthread_mutex_unlock(&ag->mu);
+            if (f->len > buf_cap) {
+                free(f);
+                return -1;
+            }
+            *opcode_out = f->opcode;
+            *len_out = f->len;
+            if (f->len) memcpy(buf_out, f->data, f->len);
+            free(f);
+            return 1;
+        }
+
+        if (ag->win_head) {
+            kl_stream_t *s = ag->win_head;
+            uint32_t delta = s->pending_window;
+            uint32_t sid = s->id;
+            unlink_window_locked(ag, s);
+            bool ok = !s->closed && !s->remote_eof && delta > 0;
+            if (ok) {
+                ag->tx_window = s;
+                ag->tx_credit = delta;
+            }
+            pthread_mutex_unlock(&ag->mu);
+            if (!ok) continue;
+
+            uint8_t payload[4] = {
+                (uint8_t)((delta >> 24) & 0xFF),
+                (uint8_t)((delta >> 16) & 0xFF),
+                (uint8_t)((delta >> 8)  & 0xFF),
+                (uint8_t)(delta & 0xFF)
+            };
+            int n = kl_frame_seal(&ag->crypto, KL_CMD_WINDOW, sid, payload, 4, buf_out, buf_cap);
+            if (n < 0) return -1;
+            *opcode_out = WS_OP_BINARY;
+            *len_out = (size_t)n;
+            return 1;
+        }
+
+        if (ag->q_head) {
+            out_frame_t *f = ag->q_head;
             ag->q_head = f->next;
             if (!ag->q_head) ag->q_tail = NULL;
             ag->q_count--;
-            if (ag->q_count < KL_AGENT_QUEUE_MAX / 2) {
+            if (ag->q_count < KL_AGENT_QUEUE_MAX * 3 / 4) {
                 pthread_cond_broadcast(&ag->q_cv);
             }
+            pthread_mutex_unlock(&ag->mu);
+            if (f->len > buf_cap) {
+                free(f);
+                return -1;
+            }
+            *opcode_out = f->opcode;
+            *len_out = f->len;
+            if (f->len) memcpy(buf_out, f->data, f->len);
+            free(f);
+            return 1;
         }
-        pthread_mutex_unlock(&ag->mu);
 
-        if (!f) return 0;
-        int rc = kl_ws_send_frame(conn, f->opcode, f->data, f->len);
-        free(f);
-        if (rc != 0) return -1;
+        pthread_mutex_unlock(&ag->mu);
+        return 0;
     }
-    wake_fd(ag->wake_pipe[1]); /* Continue draining after servicing incoming frames. */
+}
+
+static bool agent_has_tx_work(agent_t *ag, const kl_ws_conn_t *conn, bool *failed_out) {
+    pthread_mutex_lock(&ag->mu);
+    *failed_out = ag->session_failed;
+    bool queued = ag->ctrl_head != NULL || ag->win_head != NULL || ag->q_head != NULL;
+    pthread_mutex_unlock(&ag->mu);
+    return queued || kl_ws_nb_tx_pending(conn) || conn->rx.has_pong;
+}
+
+static int agent_pump_tx(agent_t *ag, kl_ws_conn_t *conn) {
+    uint8_t wire[KL_MAX_WS_FRAME];
+    for (unsigned batch = 0; batch < 32; batch++) {
+        if (!kl_ws_nb_tx_pending(conn)) {
+            if (conn->rx.has_pong) {
+                conn->rx.has_pong = false;
+                if (kl_ws_nb_tx_begin(conn, WS_OP_PONG,
+                                      conn->rx.pong_buf, conn->rx.pong_len) != 0)
+                    return -1;
+            } else {
+                uint8_t op = 0;
+                size_t len = 0;
+                int popped = agent_pop_next_frame(ag, &op, wire, sizeof(wire), &len);
+                if (popped <= 0) return popped;
+                if (kl_ws_nb_tx_begin(conn, op, wire, len) != 0) return -1;
+            }
+        }
+        int r = kl_ws_nb_tx_flush(conn);
+        if (r <= 0) return r;
+        /* A partial WINDOW cannot grant credit while inbound DATA is still
+         * being dispatched. The stream may retire during a blocked write. */
+        if (ag->tx_credit) {
+            pthread_mutex_lock(&ag->mu);
+            if (ag->tx_window) ag->tx_window->recv_window += ag->tx_credit;
+            ag->tx_window = NULL;
+            ag->tx_credit = 0;
+            pthread_mutex_unlock(&ag->mu);
+        }
+    }
     return 0;
 }
 
 static void clear_agent_queue(agent_t *ag) {
     pthread_mutex_lock(&ag->mu);
-    out_frame_t *f = ag->q_head;
-    while (f) {
-        out_frame_t *nx = f->next;
-        free(f);
-        f = nx;
-    }
+    out_frame_t *cf = ag->ctrl_head;
+    ag->ctrl_head = ag->ctrl_tail = NULL;
+    ag->ctrl_count = 0;
+    ag->ping_queued = false;
+
+    out_frame_t *df = ag->q_head;
     ag->q_head = ag->q_tail = NULL;
     ag->q_count = 0;
+
+    ag->tx_window = NULL;
+    ag->tx_credit = 0;
+    while (ag->win_head) unlink_window_locked(ag, ag->win_head);
     pthread_cond_broadcast(&ag->q_cv);
     pthread_mutex_unlock(&ag->mu);
+
+    while (cf) {
+        out_frame_t *nx = cf->next;
+        free(cf);
+        cf = nx;
+    }
+    while (df) {
+        out_frame_t *nx = df->next;
+        free(df);
+        df = nx;
+    }
+}
+
+static int64_t next_heartbeat_delay_ms(int64_t base_ms) {
+    uint8_t r = 128;
+    (void)kl_random_bytes(&r, 1);
+    /* Apply +-25% jitter so heartbeats never form a fixed-period beacon. */
+    int64_t jitter = ((int64_t)r - 128) * (base_ms / 4) / 128;
+    int64_t delay = base_ms + jitter;
+    /* Allow margin for scheduling and transport before the Hub expires us. */
+    if (delay > KL_HUB_IDLE_TIMEOUT_MS - 10000) return KL_HUB_IDLE_TIMEOUT_MS - 10000;
+    return delay < 250 ? 250 : delay;
+}
+
+static void format_agent_ping(char *out, size_t out_sz) {
+    uint8_t n = 4;
+    (void)kl_random_bytes(&n, 1);
+    size_t id_bytes = 2 + (n % 11); /* 4..24 random hex chars */
+    char id_hex[32] = {0};
+    if (kl_random_hex(id_hex, id_bytes) != 0) {
+        snprintf(out, out_sz, "{\"type\":\"ping\",\"ts\":%ld}", (long)time(NULL));
+    } else {
+        snprintf(out, out_sz, "{\"type\":\"ping\",\"ts\":%ld,\"id\":\"%s\"}",
+                 (long)time(NULL), id_hex);
+    }
 }
 
 /* Exponential backoff sleep with +-20% jitter, interruptible every 100ms */
@@ -644,8 +1005,6 @@ int kl_agent_run(const kl_config_t *cfg) {
     if (pthread_cond_init(&ag.q_cv, NULL) != 0) goto destroy_peer_cv;
 
     if (kl_workers_init(&ag.workers) != 0) goto destroy_q_cv;
-    uint8_t *rx_buf = malloc(KL_MAX_WS_FRAME + 1);
-    if (!rx_buf) goto cleanup;
     if (kl_crypto_init(&ag.crypto, cfg->channel, cfg->padding_max) != 0) {
         KL_ERROR("Failed to initialize E2EE crypto context");
         goto cleanup;
@@ -681,6 +1040,11 @@ int kl_agent_run(const kl_config_t *cfg) {
     const int64_t hb_interval_ms = (int64_t)cfg->heartbeat_sec * 1000LL;
     const int64_t dead_timeout_ms = hb_interval_ms * 3; /* 3 missed heartbeats => force reconnect */
 
+    /* A live Hub may pause reads until the peer drains. Silence still
+     * triggers the shorter heartbeat watchdog independently. */
+    const int64_t write_timeout_ms = dead_timeout_ms > KL_HUB_IDLE_TIMEOUT_MS
+                                   ? dead_timeout_ms : KL_HUB_IDLE_TIMEOUT_MS;
+
     while (!kl_stop_requested) {
         kl_ws_conn_t conn;
         reconnect_attempts++;
@@ -693,15 +1057,16 @@ int kl_agent_run(const kl_config_t *cfg) {
             continue;
         }
 
-        /* Layer 2: Fake business subscribe handshake */
-        char hs[768];
-        snprintf(hs, sizeof(hs),
-                 "{\"action\":\"subscribe\",\"topic\":\"market_ticker\","
-                 "\"channel\":\"%s\",\"hub_auth\":\"%s\",\"role\":\"%s\",\"ts\":%ld}",
+        /* v1 Hubs ignore unknown fields. A different action prevents them
+         * from admitting us even on an explicitly shared WebSocket path. */
+        char hs[KL_REGISTRATION_MAX_BYTES + 1];
+        int hs_len = snprintf(hs, sizeof(hs),
+                 "{\"action\":\"%s\",\"version\":%d,"
+                 "\"channel\":\"%s\",\"hub_auth\":\"%s\",\"role\":\"%s\"}",
+                 KL_REGISTER_ACTION, KL_PROTOCOL_VERSION,
                  ag.crypto.channel_hash, cfg->hub_auth,
-                 cfg->mode == KL_MODE_SEND ? "send" : "recv",
-                 (long)time(NULL));
-        if (kl_ws_send_text(&conn, hs) != 0) {
+                 cfg->mode == KL_MODE_SEND ? "send" : "recv");
+        if (hs_len < 0 || (size_t)hs_len >= sizeof(hs) || kl_ws_send_text(&conn, hs) != 0) {
             kl_ws_close(&conn);
             sleep_backoff_jitter(backoff);
             if (backoff < 30) backoff *= 2;
@@ -709,7 +1074,8 @@ int kl_agent_run(const kl_config_t *cfg) {
         }
 
         uint8_t op = 0;
-        int n = kl_ws_recv_registration(&conn, &op, rx_buf, KL_REGISTRATION_MAX_BYTES);
+        uint8_t reg_buf[KL_REGISTRATION_MAX_BYTES + 1];
+        int n = kl_ws_recv_registration(&conn, &op, reg_buf, KL_REGISTRATION_MAX_BYTES);
         if (n <= 0 || op != WS_OP_TEXT) {
             KL_WARN("Hub handshake failed");
             kl_ws_close(&conn);
@@ -718,9 +1084,11 @@ int kl_agent_run(const kl_config_t *cfg) {
             continue;
         }
         kl_control_t msg;
-        if (!kl_control_parse((char *)rx_buf, (size_t)n, &msg) ||
-            !msg.status || strcmp(msg.status, "ok") || msg.peer_online < 0 || msg.authenticated != 1) {
-            KL_ERROR("Hub rejected registration or sent an invalid response");
+        if (!kl_control_parse((char *)reg_buf, (size_t)n, &msg) ||
+            msg.version != KL_PROTOCOL_VERSION || !msg.status || strcmp(msg.status, "ok") ||
+            msg.peer_online < 0 || msg.authenticated != 1) {
+            KL_ERROR("Hub rejected registration or sent an invalid response (protocol v%d required)",
+                     KL_PROTOCOL_VERSION);
             kl_ws_close(&conn);
             sleep_backoff_jitter(backoff);
             if (backoff < 30) backoff *= 2;
@@ -743,41 +1111,74 @@ int kl_agent_run(const kl_config_t *cfg) {
                 peer_online ? "true" : "false");
 
         int64_t last_hb_ms = kl_now_ms();
+        int64_t next_hb_ms = next_heartbeat_delay_ms(hb_interval_ms);
         int64_t last_rx_ms = last_hb_ms;
+        bool fatal = false;
 
-        while (!kl_stop_requested) {
-            bool wake = false;
-            int pr = kl_ws_poll_read(&conn, ag.wake_pipe[0], 1000, &wake);
+        while (!kl_stop_requested && !fatal) {
+            bool failed = false;
+            bool has_tx = agent_has_tx_work(&ag, &conn, &failed);
+            if (failed) break;
+
+            bool can_read = false, can_write = false, wake = false;
+            int64_t until_ping = last_hb_ms + next_hb_ms - kl_now_ms();
+            int timeout_ms = until_ping <= 0 ? 0 : (until_ping > 1000 ? 1000 : (int)until_ping);
+            int pr = kl_ws_nb_poll(&conn, ag.wake_pipe[0], true, has_tx, timeout_ms,
+                                   &can_read, &can_write, &wake);
             if (pr < 0) break;
 
             if (wake) {
-                if (flush_agent_queue(&ag, &conn) != 0) break;
+                uint8_t drain[64];
+                while (read(ag.wake_pipe[0], drain, sizeof(drain)) > 0) {}
             }
 
-            if (pr > 0) {
-                int mlen = kl_ws_recv_event(&conn, &op, rx_buf, KL_MAX_WS_FRAME);
-                if (mlen < 0) break;
-                last_rx_ms = kl_now_ms();
+            if (can_write || ((wake || has_tx) && !kl_ws_nb_tx_pending(&conn) && !conn.rx.want_write)) {
+                if (agent_pump_tx(&ag, &conn) < 0) break;
+            }
 
-                if (op == WS_OP_TEXT) {
-                    if (!kl_control_parse((char *)rx_buf, (size_t)mlen, &msg)) break;
-                    if (msg.type && !strcmp(msg.type, "peer")) {
-                        if (msg.online < 0) break;
-                        bool now_online = msg.online == 1;
-                        pthread_mutex_lock(&ag.mu);
-                        ag.peer_online = now_online;
-                        pthread_cond_broadcast(&ag.peer_cv);
-                        pthread_mutex_unlock(&ag.mu);
+            if (can_read && !conn.tx.want_read) {
+                for (unsigned rbatch = 0; rbatch < 32; rbatch++) {
+                    const uint8_t *msg_data = NULL;
+                    size_t msg_len = 0;
+                    int r = kl_ws_nb_recv(&conn, &op, &msg_data, &msg_len);
+                    if (r < 0) {
+                        fatal = true;
+                        break;
+                    }
+                    if (r == 0) break;
+                    last_rx_ms = kl_now_ms();
 
-                        KL_INFO("Remote peer is now %s", now_online ? "ONLINE (tunnel ready)" : "OFFLINE");
-                        if (!now_online) {
-                            stream_close_all(&ag);
-                            clear_agent_queue(&ag);
+                    if (op == WS_OP_TEXT) {
+                        if (!kl_control_parse((char *)msg_data, msg_len, &msg)) {
+                            fatal = true;
+                            break;
+                        }
+                        if (msg.type && !strcmp(msg.type, "peer")) {
+                            if (msg.online < 0) {
+                                fatal = true;
+                                break;
+                            }
+                            bool now_online = msg.online == 1;
+                            pthread_mutex_lock(&ag.mu);
+                            ag.peer_online = now_online;
+                            pthread_cond_broadcast(&ag.peer_cv);
+                            pthread_mutex_unlock(&ag.mu);
+
+                            KL_INFO("Remote peer is now %s", now_online ? "ONLINE (tunnel ready)" : "OFFLINE");
+                            if (!now_online) {
+                                stream_close_all(&ag);
+                                clear_agent_queue(&ag);
+                            }
+                        }
+                    } else if (op == WS_OP_BINARY) {
+                        if (handle_mux_frame(&ag, msg_data, msg_len) != 0) {
+                            fatal = true;
+                            break;
                         }
                     }
-                } else if (op == WS_OP_BINARY) {
-                    if (handle_mux_frame(&ag, rx_buf, (size_t)mlen) != 0) break;
                 }
+                if (!fatal && !kl_ws_nb_tx_pending(&conn) && !conn.rx.want_write &&
+                    agent_pump_tx(&ag, &conn) < 0) break;
             }
 
             int64_t now_ms = kl_now_ms();
@@ -787,11 +1188,20 @@ int kl_agent_run(const kl_config_t *cfg) {
                         (long)((now_ms - last_rx_ms) / 1000));
                 break;
             }
-            if (now_ms - last_hb_ms >= hb_interval_ms) {
-                char ping[128];
-                snprintf(ping, sizeof(ping), "{\"type\":\"ping\",\"ts\":%ld}", (long)time(NULL));
-                if (kl_ws_send_text(&conn, ping) != 0) break;
+            if (kl_ws_nb_tx_pending(&conn) &&
+                now_ms - conn.tx.last_progress_ms >= write_timeout_ms) {
+                KL_WARN("Hub link write stalled for %lds; forcing reconnect",
+                        (long)((now_ms - conn.tx.last_progress_ms) / 1000));
+                break;
+            }
+            if (now_ms - last_hb_ms >= next_hb_ms) {
+                char ping[160];
+                format_agent_ping(ping, sizeof(ping));
+                if (agent_send_ping(&ag, ping) != 0) break;
                 last_hb_ms = now_ms;
+                next_hb_ms = next_heartbeat_delay_ms(hb_interval_ms);
+                if (!kl_ws_nb_tx_pending(&conn) && !conn.rx.want_write &&
+                    agent_pump_tx(&ag, &conn) < 0) break;
             }
         }
 
@@ -803,8 +1213,8 @@ int kl_agent_run(const kl_config_t *cfg) {
         pthread_cond_broadcast(&ag.q_cv);
         pthread_mutex_unlock(&ag.mu);
 
-        clear_agent_queue(&ag);
         stream_close_all(&ag);
+        clear_agent_queue(&ag);
         kl_ws_close(&conn);
 
         if (!kl_stop_requested) {
@@ -816,16 +1226,19 @@ int kl_agent_run(const kl_config_t *cfg) {
     }
 
     if (has_listener) pthread_join(listen_tid, NULL);
-    stream_close_all(&ag);
     pthread_mutex_lock(&ag.mu);
+    ag.ws_connected = false;
+    ag.peer_online = false;
     pthread_cond_broadcast(&ag.peer_cv);
+    pthread_cond_broadcast(&ag.q_cv);
     pthread_mutex_unlock(&ag.mu);
+    stream_close_all(&ag);
+    clear_agent_queue(&ag);
     kl_workers_join(&ag.workers);
     result = ag.listener_failed ? -1 : 0;
     KL_INFO("kreamlink Agent stopped.");
 cleanup:
     if (ag.listen_fd >= 0) close(ag.listen_fd);
-    free(rx_buf);
     if (ag.wake_pipe[0] >= 0) close(ag.wake_pipe[0]);
     if (ag.wake_pipe[1] >= 0) close(ag.wake_pipe[1]);
     OPENSSL_cleanse(&ag.crypto, sizeof(ag.crypto));

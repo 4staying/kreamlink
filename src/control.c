@@ -1,8 +1,9 @@
 #include "kreamlink.h"
 
+#include <limits.h>
 #include <string.h>
 
-/* The v1 control vocabulary uses flat objects, plain string identifiers,
+/* The v2 control vocabulary uses flat objects, plain string identifiers,
  * booleans and integer timestamps/codes. Pointers refer to the input buffer. */
 static char *skip_space(char *p) {
     return p + strspn(p, " \t\r\n");
@@ -28,7 +29,7 @@ static bool set_string(const char **field, const char *value) {
 }
 
 bool kl_control_parse(char *buf, size_t len, kl_control_t *msg) {
-    *msg = (kl_control_t){.online = -1, .peer_online = -1, .authenticated = -1};
+    *msg = (kl_control_t){.version = -1, .online = -1, .peer_online = -1, .authenticated = -1};
     if (memchr(buf, '\0', len)) return false;
     buf[len] = '\0';
     char *p = skip_space(buf);
@@ -43,7 +44,7 @@ bool kl_control_parse(char *buf, size_t len, kl_control_t *msg) {
         if (*p++ != ':') return false;
         p = skip_space(p);
 
-        char *str = NULL;
+        char *str = NULL, *number = NULL;
         int boolean = -1;
         if (*p == '"') {
             str = read_string(&p);
@@ -55,12 +56,20 @@ bool kl_control_parse(char *buf, size_t len, kl_control_t *msg) {
             boolean = 0;
             p += 5;
         } else {
+            number = p;
             if (*p == '-') p++;
             if (*p < '0' || *p > '9') return false;
             p += *p == '0' ? 1 : strspn(p, "0123456789");
         }
 
-        if (!strcmp(key, "online") || !strcmp(key, "peer_online")) {
+        if (!strcmp(key, "version")) {
+            if (msg->version != -1 || !number) return false;
+            char end = *p;
+            *p = '\0';
+            int rc = kl_parse_int(number, 0, INT_MAX, &msg->version);
+            *p = end;
+            if (rc != 0) return false;
+        } else if (!strcmp(key, "online") || !strcmp(key, "peer_online")) {
             int *field = !strcmp(key, "online") ? &msg->online : &msg->peer_online;
             if (*field != -1 || boolean == -1) return false;
             *field = boolean;

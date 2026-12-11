@@ -4,11 +4,13 @@
 # Prefer KREAMLINK_HUB_PASSWORD. For file-based setup, specify an owner-only file.
 # hub_password_file: "/home/tenant/.config/kreamlink/hub.password"
 mode: "recv"
-hub: "wss://your-domain.com/api/v1/stream"
+hub: "wss://your-domain.com/api/v2/stream"
 # Set KREAMLINK_CHANNEL on both agents, or use a separate owner-only file.
 # channel_file: "/home/tenant/.config/kreamlink/channel.secret"
 listen: "127.0.0.1:10022"
 
 heartbeat: 15
 wait_peer_ms: 5000
-padding_max: 192
+padding_max: 384
+# Reset a stream after this many seconds without local write progress.
+local_stall_sec: 0  # Disabled by default

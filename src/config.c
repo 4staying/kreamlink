@@ -14,13 +14,13 @@ void kl_config_init(kl_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->mode = KL_MODE_NONE;
     cfg->log_level = KL_LOG_INFO;
-    snprintf(cfg->ws_path, sizeof(cfg->ws_path), "/api/v1/stream");
+    snprintf(cfg->ws_path, sizeof(cfg->ws_path), "%s", KL_DEFAULT_WS_PATH);
     snprintf(cfg->user_agent, sizeof(cfg->user_agent),
              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
     cfg->heartbeat_sec = 15;
     cfg->wait_peer_ms = 5000;
-    cfg->padding_max = 192;
+    cfg->padding_max = 384;
 }
 
 static char *trim(char *s) {
@@ -113,7 +113,7 @@ static int read_secret_file(const char *path, char secret[256]) {
         if (!n) break;
         used += (size_t)n;
     }
-    if (used == sizeof(raw) || memchr(raw, 0, used)) goto done;
+    if (used >= sizeof(raw) || memchr(raw, 0, used)) goto done;
     if (used && raw[used - 1] == '\n') {
         used--;
         if (used && raw[used - 1] == '\r') used--;
@@ -186,6 +186,8 @@ static int set_scalar(kl_config_t *cfg, const char *key, const char *val) {
         return kl_parse_int(val, 0, INT_MAX, &cfg->wait_peer_ms);
     } else if (!strcmp(key, "padding_max")) {
         return kl_parse_int(val, 0, KL_MAX_PADDING, &cfg->padding_max);
+    } else if (!strcmp(key, "local_stall_sec")) {
+        return kl_parse_int(val, 0, INT_MAX / 1000, &cfg->local_stall_sec);
     } else if (!strcmp(key, "log_level")) {
         if (!strcmp(val, "debug")) cfg->log_level = KL_LOG_DEBUG;
         else if (!strcmp(val, "info")) cfg->log_level = KL_LOG_INFO;

@@ -40,7 +40,7 @@ int kl_base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_sz)
 
 /* Public channel identifier sent to Hub (Hub never sees the raw secret channel). */
 int kl_channel_hash_hex(const char *channel, char out_hex[KL_CHAN_HASH_HEX_LEN + 1]) {
-    const char *prefix = "kreamlink:channel-id:v1:";
+    const char *prefix = "kreamlink:channel-id:v2:";
     uint8_t digest[SHA256_DIGEST_LENGTH];
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md) return -1;
@@ -88,11 +88,11 @@ static int hkdf_sha256(const uint8_t *salt, size_t salt_len,
 
 int kl_crypto_init(kl_crypto_t *ctx, const char *channel, int padding_max) {
     memset(ctx, 0, sizeof(*ctx));
-    ctx->padding_max = (padding_max >= 0 && padding_max <= KL_MAX_PADDING) ? padding_max : 192;
+    ctx->padding_max = (padding_max >= 0 && padding_max <= KL_MAX_PADDING) ? padding_max : 384;
     if (kl_channel_hash_hex(channel, ctx->channel_hash) != 0) return -1;
 
-    const char *salt = "kreamlink-e2ee-salt-v1";
-    const char *info = "kreamlink-aes256gcm-key-v1";
+    const char *salt = "kreamlink-e2ee-salt-v2";
+    const char *info = "kreamlink-aes256gcm-key-v2";
     return hkdf_sha256((const uint8_t *)salt, strlen(salt),
                        (const uint8_t *)channel, strlen(channel),
                        (const uint8_t *)info, strlen(info),
@@ -130,12 +130,15 @@ int kl_frame_seal(const kl_crypto_t *ctx,
     if (ctx->padding_max > 0) {
         uint8_t r[2];
         if (kl_random_bytes(r, sizeof(r)) != 0) return -1;
-        /* Add slightly more jitter on small packets (e.g. SSH keystrokes) */
-        uint16_t span = (uint16_t)(ctx->padding_max + 1);
-        pad_len = (uint16_t)((((uint16_t)r[0] << 8) | r[1]) % span);
-        if (data_len < 128 && pad_len < 16 && ctx->padding_max >= 32) {
-            pad_len = (uint16_t)(pad_len + 16);
+        /* Smooth uniform padding without abrupt step thresholds. */
+        uint16_t rand16 = (uint16_t)(((uint16_t)r[0] << 8) | r[1]);
+        uint16_t min_pad = 0;
+        if (data_len < 1024 && ctx->padding_max >= 64) {
+            min_pad = (uint16_t)(ctx->padding_max / 8);
+            if (min_pad > 48) min_pad = 48;
         }
+        uint16_t span = (uint16_t)(ctx->padding_max - min_pad + 1);
+        pad_len = (uint16_t)(min_pad + (rand16 % span));
     }
 
     size_t plain_len = KL_MUX_HDR_LEN + data_len;

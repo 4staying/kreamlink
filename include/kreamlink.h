@@ -10,6 +10,9 @@
 
 /* Version */
 #define KREAMLINK_VERSION "0.1.0"
+#define KL_PROTOCOL_VERSION 2
+#define KL_REGISTER_ACTION "register"
+#define KL_DEFAULT_WS_PATH "/api/v2/stream"
 
 /* Protocol & framing constants */
 #define KL_KEY_LEN           32   /* AES-256-GCM key */
@@ -19,7 +22,7 @@
 
 #define KL_MUX_HDR_LEN       5    /* 1-byte cmd + 4-byte stream_id (big-endian) */
 #define KL_MAX_PAYLOAD       16384 /* Max plaintext chunk per mux frame */
-#define KL_MAX_PADDING       256  /* Max random padding bytes */
+#define KL_MAX_PADDING       1024 /* Max random padding bytes */
 #define KL_MAX_WS_FRAME      (64 * 1024)
 
 /* Encrypted inner mux commands (invisible to Hub) */
@@ -29,7 +32,8 @@ enum {
     KL_CMD_OPEN_FAIL = 3,
     KL_CMD_DATA      = 4,
     KL_CMD_CLOSE     = 5,
-    KL_CMD_EOF       = 6
+    KL_CMD_EOF       = 6,
+    KL_CMD_WINDOW    = 7   /* 4-byte big-endian uint32_t flow-control credit */
 };
 
 /* Operating modes */
@@ -50,6 +54,7 @@ typedef enum {
 
 /* Maximum allowed tokens in Hub allowlist */
 #define KL_MAX_ALLOWED_TOKENS 64
+#define KL_HUB_IDLE_TIMEOUT_MS 90000
 #define KL_REGISTRATION_MAX_BYTES 1024
 #define KL_REGISTRATION_MAX_FRAMES 16
 #define KL_HUB_AUTH_CAP 341 /* Base64 of up to 255 password bytes, plus NUL */
@@ -63,7 +68,7 @@ typedef struct {
     char hub_auth[KL_HUB_AUTH_CAP];
     char hub_password_file[1024];
     char channel_file[1024];
-    char ws_path[256];          /* Default: /api/v1/stream */
+    char ws_path[256];          /* Default: /api/v2/stream */
     char subprotocol[128];      /* Optional WebSocket subprotocol */
     char user_agent[256];       /* Optional User-Agent disguise */
     char cookie[256];           /* Optional Cookie on outgoing requests */
@@ -76,13 +81,14 @@ typedef struct {
     int  allowed_token_count;
 
     /* Agent-specific */
-    char hub_url[512];          /* e.g. "wss://your-domain.com/api/v1/stream" */
+    char hub_url[512];          /* e.g. "wss://your-domain.com/api/v2/stream" */
     char channel[256];          /* Shared secret channel token */
     char target_addr[128];      /* Receiver target, e.g. "127.0.0.1:22" */
     bool insecure_tls;          /* Skip TLS certificate verification (for testing) */
     int  heartbeat_sec;         /* Default: 15 */
     int  wait_peer_ms;          /* Sender wait timeout when peer offline, default: 5000 */
-    int  padding_max;           /* Max random padding bytes (0..256), default: 192 */
+    int  padding_max;           /* Max random padding bytes (0..1024), default: 384 */
+    int  local_stall_sec;       /* Optional local write-stall reset timeout in seconds (0 = disabled) */
 } kl_config_t;
 
 /* Parsed URL */
@@ -103,6 +109,40 @@ enum {
     WS_OP_PONG   = 0xA
 };
 
+/* Non-blocking incremental WebSocket TX/RX state */
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+    size_t   off;
+    bool     want_read;
+    bool     want_write;
+    int64_t  last_progress_ms;
+} kl_ws_tx_t;
+
+typedef struct {
+    int      stage;      /* 0=hdr2, 1=extlen, 2=mask, 3=payload */
+    uint8_t  tmp[8];
+    size_t   tmp_got;
+    size_t   tmp_need;
+    bool     fin;
+    uint8_t  op;
+    bool     masked;
+    uint8_t  mask_key[4];
+    uint64_t plen;
+    uint64_t pgot;
+    uint8_t  ctrl[128];
+    uint8_t *msg_buf;
+    size_t   msg_len;
+    uint8_t  msg_op;
+    bool     msg_started;
+    bool     want_read;
+    bool     want_write;
+    bool     has_pong;
+    uint8_t  pong_buf[125];
+    size_t   pong_len;
+} kl_ws_rx_t;
+
 /* Transport connection (plain TCP or OpenSSL TLS) */
 typedef struct {
     int      fd;
@@ -110,6 +150,8 @@ typedef struct {
     SSL_CTX *ssl_ctx;
     bool     is_client;
     bool     owns_ctx;
+    kl_ws_tx_t tx;
+    kl_ws_rx_t rx;
 } kl_ws_conn_t;
 
 /* Crypto context for E2EE */
@@ -128,11 +170,11 @@ void kl_log(kl_log_level_t lvl, const char *fmt, ...);
 #define KL_WARN(...)  kl_log(KL_LOG_WARN,  __VA_ARGS__)
 #define KL_ERROR(...) kl_log(KL_LOG_ERROR, __VA_ARGS__)
 
-/* v1 control message. A missing boolean is -1. Parsing modifies buf,
+/* v2 control message. Missing version and booleans are -1. Parsing modifies buf,
  * which must have room for a terminator at buf[len]. */
 typedef struct {
     const char *action, *role, *channel, *type, *status, *hub_auth;
-    int online, peer_online, authenticated;
+    int version, online, peer_online, authenticated;
 } kl_control_t;
 bool kl_control_parse(char *buf, size_t len, kl_control_t *msg);
 
@@ -201,6 +243,22 @@ int  kl_ws_recv_event(kl_ws_conn_t *conn, uint8_t *opcode_out, uint8_t *buf, siz
 /* Returns >0 if data is immediately readable (including OpenSSL internal buffer) or becomes readable within timeout_ms.
  * Returns 0 on timeout, -1 on error. */
 int  kl_ws_poll_read(kl_ws_conn_t *conn, int wakeup_fd, int timeout_ms, bool *wakeup_ready);
+
+/* Non-blocking full-duplex WebSocket frame transport for steady-state event loops. */
+bool kl_ws_nb_tx_pending(const kl_ws_conn_t *conn);
+int  kl_ws_nb_tx_begin(kl_ws_conn_t *conn, uint8_t opcode,
+                       const uint8_t *payload, size_t len);
+/* Returns 1 when current frame is flushed, 0 on EAGAIN/WANT_*, -1 on fatal error. */
+int  kl_ws_nb_tx_flush(kl_ws_conn_t *conn);
+/* Returns 1 when a complete message (or standalone PING/PONG) is ready,
+ * 0 on EAGAIN/WANT_* or a fragment batch boundary, -2 on CLOSE, -1 on error/EOF. */
+int  kl_ws_nb_recv(kl_ws_conn_t *conn, uint8_t *opcode_out,
+                   const uint8_t **data_out, size_t *len_out);
+/* Polls conn->fd (respecting SSL WANT_READ/WANT_WRITE) and wakeup_fd.
+ * Returns 1 if any event is ready, 0 on timeout, -1 on fatal error/hangup. */
+int  kl_ws_nb_poll(kl_ws_conn_t *conn, int wakeup_fd,
+                   bool want_read, bool want_write, int timeout_ms,
+                   bool *can_read, bool *can_write, bool *wakeup_ready);
 
 /* Joinable, bounded workers shared by Hub clients and Agent streams. */
 #define KL_MAX_WORKERS 128

@@ -32,6 +32,21 @@ void kl_set_tcp_nodelay(int fd) {
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    int idle = 30;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    int idle = 30;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 10;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
 #ifdef SO_NOSIGPIPE
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
@@ -427,6 +442,10 @@ static int ws_connect_fd(kl_ws_conn_t *conn, int fd, const kl_url_t *url,
             return -1;
         }
         conn->owns_ctx = true;
+        SSL_CTX_set_mode(conn->ssl_ctx,
+                         SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        static const unsigned char alpn_http11[] = "\x08http/1.1";
+        (void)SSL_CTX_set_alpn_protos(conn->ssl_ctx, alpn_http11, sizeof(alpn_http11) - 1);
         if (!SSL_CTX_set_min_proto_version(conn->ssl_ctx, TLS1_2_VERSION)) {
             kl_ws_close(conn);
             return -1;
@@ -504,10 +523,16 @@ static int ws_connect_fd(kl_ws_conn_t *conn, int fd, const kl_url_t *url,
         "Host: %s\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
+        "Origin: %s://%s\r\n"
+        "Pragma: no-cache\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Accept-Language: en-US,en;q=0.9\r\n"
         "Sec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n"
         "User-Agent: %s\r\n%s%s%s%s%s%s\r\n",
-        url->path, host_hdr, ws_key, cfg->user_agent,
+        url->path, host_hdr,
+        url->use_tls ? "https" : "http", host_hdr,
+        ws_key, cfg->user_agent,
         cfg->cookie[0] ? "Cookie: " : "", cfg->cookie, cfg->cookie[0] ? "\r\n" : "",
         cfg->subprotocol[0] ? "Sec-WebSocket-Protocol: " : "", cfg->subprotocol,
         cfg->subprotocol[0] ? "\r\n" : "");
@@ -567,14 +592,22 @@ int kl_ws_connect(kl_ws_conn_t *conn, const kl_config_t *cfg, int timeout_ms) {
 
 static void send_decoy_response(kl_ws_conn_t *conn) {
     const char *body = "{\"status\":\"ok\",\"service\":\"gateway\",\"version\":\"2.4.1\"}\n";
+    char date_buf[64] = {0};
+    time_t now = time(NULL);
+    struct tm gmt;
+    if (gmtime_r(&now, &gmt)) {
+        strftime(date_buf, sizeof(date_buf), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &gmt);
+    }
     char resp[512];
     int n = snprintf(resp, sizeof(resp),
         "HTTP/1.1 200 OK\r\n"
+        "%s"
         "Content-Type: application/json; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
+        "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n%s",
-        strlen(body), body);
-    if (n > 0) {
+        date_buf, strlen(body), body);
+    if (n > 0 && (size_t)n < sizeof(resp)) {
         transport_write_all(conn, (const uint8_t *)resp, (size_t)n);
     }
 }
@@ -667,7 +700,8 @@ int kl_ws_accept_server(kl_ws_conn_t *conn, int client_fd, SSL_CTX *tls_ctx,
             accept_val);
     }
 
-    if (transport_write_all(conn, (const uint8_t *)resp, (size_t)resp_len) != resp_len) {
+    if (resp_len < 0 || (size_t)resp_len >= sizeof(resp) ||
+        transport_write_all(conn, (const uint8_t *)resp, (size_t)resp_len) != resp_len) {
         kl_ws_close(conn);
         return -1;
     }
@@ -691,6 +725,10 @@ void kl_ws_close(kl_ws_conn_t *conn) {
         close(conn->fd);
         conn->fd = -1;
     }
+    free(conn->tx.buf);
+    free(conn->rx.msg_buf);
+    memset(&conn->tx, 0, sizeof(conn->tx));
+    memset(&conn->rx, 0, sizeof(conn->rx));
     ERR_clear_error();
 }
 
@@ -907,4 +945,363 @@ int kl_ws_poll_read(kl_ws_conn_t *conn, int wakeup_fd, int timeout_ms, bool *wak
         return 1;
     }
     return 0;
+}
+
+bool kl_ws_nb_tx_pending(const kl_ws_conn_t *conn) {
+    return conn && conn->tx.off < conn->tx.len;
+}
+
+int kl_ws_nb_tx_begin(kl_ws_conn_t *conn, uint8_t opcode,
+                      const uint8_t *payload, size_t len) {
+    if (!conn || kl_ws_nb_tx_pending(conn) || len > KL_MAX_WS_FRAME) return -1;
+
+    uint8_t hdr[14];
+    size_t hdr_len = 0;
+    hdr[0] = (uint8_t)(0x80 | (opcode & 0x0F));
+
+    uint8_t mask_bit = conn->is_client ? 0x80 : 0x00;
+    if (len < 126) {
+        hdr[1] = (uint8_t)(mask_bit | len);
+        hdr_len = 2;
+    } else if (len <= 0xFFFF) {
+        hdr[1] = (uint8_t)(mask_bit | 126);
+        hdr[2] = (uint8_t)((len >> 8) & 0xFF);
+        hdr[3] = (uint8_t)(len & 0xFF);
+        hdr_len = 4;
+    } else {
+        hdr[1] = (uint8_t)(mask_bit | 127);
+        for (int i = 0; i < 8; i++) {
+            hdr[2 + i] = (uint8_t)(((uint64_t)len >> (56 - i * 8)) & 0xFF);
+        }
+        hdr_len = 10;
+    }
+
+    uint8_t mask_key[4] = {0};
+    if (conn->is_client) {
+        if (kl_random_bytes(mask_key, 4) != 0) return -1;
+        memcpy(hdr + hdr_len, mask_key, 4);
+        hdr_len += 4;
+    }
+
+    size_t total = hdr_len + len;
+    if (conn->tx.cap < total) {
+        size_t want_cap = 14 + KL_MAX_WS_FRAME;
+        if (want_cap < total) want_cap = total;
+        uint8_t *nbuf = realloc(conn->tx.buf, want_cap);
+        if (!nbuf) return -1;
+        conn->tx.buf = nbuf;
+        conn->tx.cap = want_cap;
+    }
+
+    memcpy(conn->tx.buf, hdr, hdr_len);
+    if (len > 0) {
+        if (conn->is_client) {
+            for (size_t i = 0; i < len; i++) {
+                conn->tx.buf[hdr_len + i] = payload[i] ^ mask_key[i & 3];
+            }
+        } else {
+            memcpy(conn->tx.buf + hdr_len, payload, len);
+        }
+    }
+
+    conn->tx.len = total;
+    conn->tx.off = 0;
+    conn->tx.want_read = false;
+    conn->tx.want_write = false;
+    conn->tx.last_progress_ms = kl_now_ms();
+    return 0;
+}
+
+int kl_ws_nb_tx_flush(kl_ws_conn_t *conn) {
+    if (!conn) return -1;
+    while (conn->tx.off < conn->tx.len) {
+        size_t rem = conn->tx.len - conn->tx.off;
+        if (conn->ssl) {
+            ERR_clear_error();
+            int n = SSL_write(conn->ssl, conn->tx.buf + conn->tx.off, (int)rem);
+            if (n > 0) {
+                conn->tx.off += (size_t)n;
+                conn->tx.want_read = false;
+                conn->tx.want_write = false;
+                conn->tx.last_progress_ms = kl_now_ms();
+                continue;
+            }
+            int err = SSL_get_error(conn->ssl, n);
+            if (err == SSL_ERROR_WANT_WRITE) {
+                conn->tx.want_write = true;
+                conn->tx.want_read = false;
+                return 0;
+            }
+            if (err == SSL_ERROR_WANT_READ) {
+                conn->tx.want_read = true;
+                conn->tx.want_write = false;
+                return 0;
+            }
+            ERR_clear_error();
+            return -1;
+        } else {
+            ssize_t n = write(conn->fd, conn->tx.buf + conn->tx.off, rem);
+            if (n > 0) {
+                conn->tx.off += (size_t)n;
+                conn->tx.want_write = false;
+                conn->tx.want_read = false;
+                conn->tx.last_progress_ms = kl_now_ms();
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                conn->tx.want_write = true;
+                conn->tx.want_read = false;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    conn->tx.off = 0;
+    conn->tx.len = 0;
+    conn->tx.want_read = false;
+    conn->tx.want_write = false;
+    return 1;
+}
+
+static int nb_read_some(kl_ws_conn_t *conn, uint8_t *dst, size_t need, size_t *got) {
+    while (*got < need) {
+        size_t rem = need - *got;
+        if (conn->ssl) {
+            ERR_clear_error();
+            int n = SSL_read(conn->ssl, dst + *got, (int)rem);
+            if (n > 0) {
+                *got += (size_t)n;
+                conn->rx.want_read = false;
+                conn->rx.want_write = false;
+                continue;
+            }
+            int err = SSL_get_error(conn->ssl, n);
+            if (err == SSL_ERROR_WANT_READ) {
+                conn->rx.want_read = true;
+                conn->rx.want_write = false;
+                return 0;
+            }
+            if (err == SSL_ERROR_WANT_WRITE) {
+                conn->rx.want_write = true;
+                conn->rx.want_read = false;
+                return 0;
+            }
+            ERR_clear_error();
+            return -1;
+        } else {
+            ssize_t n = recv(conn->fd, dst + *got, rem, 0);
+            if (n > 0) {
+                *got += (size_t)n;
+                conn->rx.want_read = false;
+                conn->rx.want_write = false;
+                continue;
+            }
+            if (n == 0) return -1;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                conn->rx.want_read = true;
+                conn->rx.want_write = false;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    return 1;
+}
+
+int kl_ws_nb_recv(kl_ws_conn_t *conn, uint8_t *opcode_out,
+                  const uint8_t **data_out, size_t *len_out) {
+    if (!conn) return -1;
+    kl_ws_rx_t *rx = &conn->rx;
+    if (!rx->msg_buf) {
+        rx->msg_buf = malloc(KL_MAX_WS_FRAME + 1);
+        if (!rx->msg_buf) return -1;
+    }
+
+    /* Bound work even when many empty continuations or interleaved
+     * control frames arrive without a gap. The next poll also checks TLS. */
+    for (unsigned frames = 0; frames < 32; frames++) {
+        if (rx->stage == 0) {
+            int r = nb_read_some(conn, rx->tmp, 2, &rx->tmp_got);
+            if (r <= 0) return r;
+
+            rx->fin = (rx->tmp[0] & 0x80) != 0;
+            rx->op = rx->tmp[0] & 0x0F;
+            rx->masked = (rx->tmp[1] & 0x80) != 0;
+            rx->plen = rx->tmp[1] & 0x7F;
+            rx->tmp_got = 0;
+
+            if ((rx->tmp[0] & 0x70) || rx->masked == conn->is_client) return -1;
+            if (rx->op >= 8) {
+                if ((rx->op != WS_OP_PING && rx->op != WS_OP_PONG && rx->op != WS_OP_CLOSE) ||
+                    !rx->fin || rx->plen > 125 || (rx->op == WS_OP_CLOSE && rx->plen == 1))
+                    return -1;
+            } else if (rx->msg_started ? rx->op != WS_OP_CONT
+                                       : (rx->op != WS_OP_TEXT && rx->op != WS_OP_BINARY)) {
+                return -1;
+            }
+
+            if (rx->plen == 126) {
+                rx->tmp_need = 2;
+                rx->stage = 1;
+            } else if (rx->plen == 127) {
+                rx->tmp_need = 8;
+                rx->stage = 1;
+            } else {
+                rx->stage = rx->masked ? 2 : 3;
+                rx->pgot = 0;
+            }
+        }
+
+        if (rx->stage == 1) {
+            int r = nb_read_some(conn, rx->tmp, rx->tmp_need, &rx->tmp_got);
+            if (r <= 0) return r;
+            if (rx->tmp_need == 2) {
+                rx->plen = ((uint64_t)rx->tmp[0] << 8) | rx->tmp[1];
+                if (rx->plen < 126) return -1;
+            } else {
+                rx->plen = 0;
+                for (int i = 0; i < 8; i++) rx->plen = (rx->plen << 8) | rx->tmp[i];
+                if ((rx->tmp[0] & 0x80) || rx->plen <= 65535) return -1;
+            }
+            rx->tmp_got = 0;
+            rx->stage = rx->masked ? 2 : 3;
+            rx->pgot = 0;
+        }
+
+        if (rx->stage == 2) {
+            int r = nb_read_some(conn, rx->mask_key, 4, &rx->tmp_got);
+            if (r <= 0) return r;
+            rx->tmp_got = 0;
+            rx->stage = 3;
+            rx->pgot = 0;
+        }
+
+        if (rx->stage == 3) {
+            bool is_ctrl = (rx->op == WS_OP_PING || rx->op == WS_OP_PONG || rx->op == WS_OP_CLOSE);
+            if (!is_ctrl && rx->plen > KL_MAX_WS_FRAME - rx->msg_len) return -1;
+
+            uint8_t *dst = is_ctrl ? rx->ctrl : (rx->msg_buf + rx->msg_len);
+            size_t prev = (size_t)rx->pgot;
+            size_t got = prev;
+            int r = nb_read_some(conn, dst, (size_t)rx->plen, &got);
+            if (rx->masked && got > prev) {
+                for (size_t i = prev; i < got; i++) dst[i] ^= rx->mask_key[i & 3];
+            }
+            rx->pgot = got;
+            if (r <= 0) return r;
+
+            /* Frame complete; reset frame parser for the next frame. */
+            rx->stage = 0;
+            rx->tmp_got = 0;
+            rx->pgot = 0;
+
+            if (is_ctrl) {
+                if (rx->op == WS_OP_CLOSE) return -2;
+                if (rx->op == WS_OP_PING) {
+                    if (rx->plen > 0) memcpy(rx->pong_buf, rx->ctrl, (size_t)rx->plen);
+                    rx->pong_len = (size_t)rx->plen;
+                    rx->has_pong = true;
+                }
+                if (!rx->msg_started) {
+                    if (opcode_out) *opcode_out = rx->op;
+                    if (data_out) *data_out = NULL;
+                    if (len_out) *len_out = 0;
+                    return 1;
+                }
+                continue;
+            }
+
+            if (!rx->msg_started) {
+                rx->msg_op = rx->op;
+                rx->msg_started = true;
+            }
+            rx->msg_len += (size_t)rx->plen;
+
+            if (rx->fin) {
+                rx->msg_buf[rx->msg_len] = '\0';
+                if (opcode_out) *opcode_out = rx->msg_op;
+                if (data_out) *data_out = rx->msg_buf;
+                if (len_out) *len_out = rx->msg_len;
+                rx->msg_started = false;
+                rx->msg_len = 0;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int kl_ws_nb_poll(kl_ws_conn_t *conn, int wakeup_fd,
+                  bool want_read, bool want_write, int timeout_ms,
+                  bool *can_read, bool *can_write, bool *wakeup_ready) {
+    if (can_read) *can_read = false;
+    if (can_write) *can_write = false;
+    if (wakeup_ready) *wakeup_ready = false;
+
+    bool ssl_buffered = want_read && conn->ssl && SSL_pending(conn->ssl) > 0 &&
+                        !conn->rx.want_write && !conn->tx.want_read;
+    short ev = 0;
+    if ((want_read && !conn->rx.want_write) || conn->tx.want_read) ev |= POLLIN;
+    if ((want_write && !conn->tx.want_read) || conn->rx.want_write) ev |= POLLOUT;
+
+    struct pollfd fds[2];
+    nfds_t nfds = 1;
+    fds[0].fd = conn->fd;
+    fds[0].events = ev;
+    fds[0].revents = 0;
+    if (wakeup_fd >= 0) {
+        fds[1].fd = wakeup_fd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        nfds = 2;
+    }
+
+    int rc = poll(fds, nfds, ssl_buffered ? 0 : timeout_ms);
+    if (rc < 0) {
+        if (errno == EINTR) {
+            if (ssl_buffered && can_read) {
+                *can_read = true;
+                return 1;
+            }
+            return 0;
+        }
+        return -1;
+    }
+
+    if (nfds == 2) {
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        if ((fds[1].revents & POLLIN) && wakeup_ready) *wakeup_ready = true;
+    }
+    if (fds[0].revents & POLLNVAL) return -1;
+
+    bool ready = ssl_buffered || (wakeup_ready && *wakeup_ready);
+    if (ssl_buffered && can_read) *can_read = true;
+
+    if (fds[0].revents & (POLLERR | POLLHUP)) {
+        if (!want_read && !want_write) return -1;
+        if (want_read && can_read) *can_read = true;
+        if (want_write && can_write) *can_write = true;
+        return 1;
+    }
+    if (fds[0].revents & POLLIN) {
+        if (conn->tx.want_read && want_write && can_write) {
+            *can_write = true;
+            ready = true;
+        } else if (want_read && !conn->rx.want_write && can_read) {
+            *can_read = true;
+            ready = true;
+        }
+    }
+    if (fds[0].revents & POLLOUT) {
+        if (conn->rx.want_write && want_read && can_read) {
+            *can_read = true;
+            ready = true;
+        } else if (want_write && !conn->tx.want_read && can_write) {
+            *can_write = true;
+            ready = true;
+        }
+    }
+    return ready ? 1 : 0;
 }

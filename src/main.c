@@ -19,12 +19,12 @@ static void handle_signal(int sig) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-        "kreamlink v%s - Minimalist WSS Reverse Tunnel & E2EE Relay (Linux / macOS)\n\n"
+        "kreamlink v%s (protocol v%d) - Minimalist WSS Reverse Tunnel & E2EE Relay (Linux / macOS)\n\n"
         "Usage:\n"
         "  %s -c <config.yaml> [overrides...]\n"
-        "  %s hub  [-l 127.0.0.1:8080] [--path /api/v1/stream] [--tls-cert C --tls-key K]\n"
-        "  %s recv -u wss://host/api/v1/stream -l 127.0.0.1:10022\n"
-        "  %s send -u wss://host/api/v1/stream -t 127.0.0.1:22\n\n"
+        "  %s hub  [-l 127.0.0.1:8080] [--path " KL_DEFAULT_WS_PATH "] [--tls-cert C --tls-key K]\n"
+        "  %s recv -u wss://host" KL_DEFAULT_WS_PATH " -l 127.0.0.1:10022\n"
+        "  %s send -u wss://host" KL_DEFAULT_WS_PATH " -t 127.0.0.1:22\n\n"
         "Credentials: KREAMLINK_HUB_PASSWORD (all roles), KREAMLINK_CHANNEL (agents).\n"
         "Config files can reference hub_password_file and channel_file.\n\n"
         "Options:\n"
@@ -33,7 +33,7 @@ static void print_usage(const char *prog) {
         "  -u, --hub <url>           Hub WebSocket URL (ws:// or wss://)\n"
         "  -k, --channel <secret>    Legacy channel argument (visible in process listings)\n"
         "  -t, --target <addr>       Sender target address to expose (e.g. 127.0.0.1:22)\n"
-        "      --path <ws_path>      Hub WebSocket path (default: /api/v1/stream)\n"
+        "      --path <ws_path>      Hub WebSocket path (default: " KL_DEFAULT_WS_PATH ")\n"
         "      --subprotocol <val>   Optional WebSocket subprotocol negotiation\n"
         "      --cookie <val>        Optional Cookie sent by agents\n"
         "      --ua <val>            Optional User-Agent header\n"
@@ -42,10 +42,11 @@ static void print_usage(const char *prog) {
         "      --insecure            Allow unverified WSS or plain WS on numeric loopback (testing only)\n"
         "      --heartbeat <sec>     Heartbeat interval in seconds (default: 15)\n"
         "      --wait-peer <ms>      Receiver wait timeout when sender offline (default: 5000)\n"
-        "      --padding <bytes>     Max random padding bytes 0..256 (default: 192)\n"
+        "      --padding <bytes>     Max random padding bytes 0..1024 (default: 384)\n"
+        "      --local-stall <sec>   Optional local write-stall reset timeout (default: 0 = off)\n"
         "  -v, --verbose             Enable debug logging\n"
         "  -h, --help                Show this help message\n",
-        KREAMLINK_VERSION, prog, prog, prog, prog);
+        KREAMLINK_VERSION, KL_PROTOCOL_VERSION, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -81,7 +82,8 @@ int main(int argc, char **argv) {
         OPT_INSECURE,
         OPT_HEARTBEAT,
         OPT_WAIT_PEER,
-        OPT_PADDING
+        OPT_PADDING,
+        OPT_LOCAL_STALL
     };
 
     static struct option long_opts[] = {
@@ -100,6 +102,7 @@ int main(int argc, char **argv) {
         {"heartbeat",   required_argument, NULL, OPT_HEARTBEAT},
         {"wait-peer",   required_argument, NULL, OPT_WAIT_PEER},
         {"padding",     required_argument, NULL, OPT_PADDING},
+        {"local-stall", required_argument, NULL, OPT_LOCAL_STALL},
         {"verbose",     no_argument,       NULL, 'v'},
         {"help",        no_argument,       NULL, 'h'},
         {0, 0, 0, 0}
@@ -157,6 +160,9 @@ int main(int argc, char **argv) {
                 break;
             case OPT_PADDING:
                 if (kl_parse_int(optarg, 0, KL_MAX_PADDING, &cfg.padding_max) != 0) goto invalid_option;
+                break;
+            case OPT_LOCAL_STALL:
+                if (kl_parse_int(optarg, 0, INT_MAX / 1000, &cfg.local_stall_sec) != 0) goto invalid_option;
                 break;
             case 'v':
                 cfg.log_level = KL_LOG_DEBUG;

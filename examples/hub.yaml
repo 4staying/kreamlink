@@ -3,9 +3,9 @@
 # hub_password_file: "/home/tenant/.config/kreamlink/hub.password"
 mode: "hub"
 listen: "127.0.0.1:8080"
-ws_path: "/api/v1/stream"
+ws_path: "/api/v2/stream"
 
-# Optional allowlist. Use derived channel IDs in shared configuration.
+# Optional allowlist. Use v2 channel IDs derived as described in docs/protocol-v2.md.
 # Leave commented out to allow authenticated agents to pair on any channel.
 # allowed_tokens:
 #   - "<64-character lowercase channel ID>"

@@ -79,6 +79,72 @@ static void test_frames(void) {
     kl_ws_close(&server);
 }
 
+static void test_nb_frames(void) {
+    int fd[2], sz = 4096;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    assert(kl_set_nonblocking(fd[0], true) == 0);
+    assert(kl_set_nonblocking(fd[1], true) == 0);
+    assert(setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0);
+    assert(setsockopt(fd[1], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0);
+
+    kl_ws_conn_t client = { .fd = fd[0], .is_client = true };
+    kl_ws_conn_t server = { .fd = fd[1] };
+    uint8_t payload[KL_MAX_WS_FRAME];
+    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i * 7 + 3);
+
+    /* Non-blocking send + receive of max-size frame across small socket buffers. */
+    assert(kl_ws_nb_tx_begin(&client, WS_OP_BINARY, payload, sizeof(payload)) == 0);
+    uint8_t op = 0;
+    const uint8_t *rx_data = NULL;
+    size_t rx_len = 0;
+    bool got = false;
+    while (!got || kl_ws_nb_tx_pending(&client)) {
+        if (kl_ws_nb_tx_pending(&client)) assert(kl_ws_nb_tx_flush(&client) >= 0);
+        if (!got) {
+            int r = kl_ws_nb_recv(&server, &op, &rx_data, &rx_len);
+            assert(r >= 0);
+            if (r == 1) got = true;
+        }
+    }
+    assert(got && op == WS_OP_BINARY && rx_len == sizeof(payload) && !memcmp(rx_data, payload, sizeof(payload)));
+
+    /* Fragmented message with interleaved PING must stage auto-PONG and reassemble. */
+    const uint8_t frags[] = {0x01, 1, 'h', 0x89, 2, 'p', 'i', 0x80, 1, 'i'};
+    assert(write(server.fd, frags, sizeof(frags)) == (ssize_t)sizeof(frags));
+    assert(kl_ws_nb_recv(&client, &op, &rx_data, &rx_len) == 1);
+    assert(op == WS_OP_TEXT && rx_len == 2 && !memcmp(rx_data, "hi", 2));
+    assert(client.rx.has_pong && client.rx.pong_len == 2 && !memcmp(client.rx.pong_buf, "pi", 2));
+
+    /* Long runs of fragments yield to the event loop, retaining parser state. */
+    uint8_t parts[2 * 100] = {0x02, 0};
+    parts[sizeof(parts) - 2] = 0x80;
+    assert(write(server.fd, parts, sizeof(parts)) == sizeof(parts));
+    assert(!kl_ws_nb_recv(&client, &op, &rx_data, &rx_len) && client.rx.msg_started);
+    int r;
+    do {
+        r = kl_ws_nb_recv(&client, &op, &rx_data, &rx_len);
+    } while (r == 0);
+    assert(r == 1 && op == WS_OP_BINARY && !rx_len);
+
+    /* Yield between every byte of the extended length, mask, and body. */
+    uint8_t partial[8 + 126] = {0x82, 0xfe, 0, 126, 3, 9, 17, 23};
+    for (size_t i = 8; i < sizeof(partial); i++)
+        partial[i] = payload[i - 8] ^ partial[4 + (i & 3)];
+    for (size_t i = 0; i < sizeof(partial); i++) {
+        assert(write(client.fd, partial + i, 1) == 1);
+        assert(kl_ws_nb_recv(&server, &op, &rx_data, &rx_len) == (i + 1 == sizeof(partial)));
+    }
+    assert(op == WS_OP_BINARY && rx_len == 126 && !memcmp(rx_data, payload, rx_len));
+
+    /* CLOSE control frame returns -2 cleanly. */
+    const uint8_t close_frame[] = {0x88, 0x00};
+    assert(write(server.fd, close_frame, sizeof(close_frame)) == (ssize_t)sizeof(close_frame));
+    assert(kl_ws_nb_recv(&client, &op, &rx_data, &rx_len) == -2);
+
+    kl_ws_close(&client);
+    kl_ws_close(&server);
+}
+
 typedef struct {
     pthread_t tid;
     kl_ws_conn_t conn;
@@ -110,11 +176,16 @@ static void expect_text(test_peer_t *peer, const char *expected) {
     assert(n > 0 && op == WS_OP_TEXT);
     buf[n] = 0;
     assert(strstr((char *)buf, expected));
+    if (strstr((char *)buf, "\"status\":\"ok\"")) {
+        kl_control_t reply;
+        assert(kl_control_parse((char *)buf, (size_t)n, &reply));
+        assert(reply.version == 2 && reply.authenticated == 1);
+    }
 }
 
-static void subscribe_peer(test_peer_t *peer, const char *role, const char *channel, const char *auth) {
+static void register_peer(test_peer_t *peer, const char *role, const char *channel, const char *auth) {
     char req[256];
-    snprintf(req, sizeof(req), "{\"action\":\"subscribe\",\"role\":\"%s\",\"channel\":\"%s\"%s%s%s}",
+    snprintf(req, sizeof(req), "{\"action\":\"register\",\"version\":2,\"role\":\"%s\",\"channel\":\"%s\"%s%s%s}",
              role, channel, auth ? ",\"hub_auth\":\"" : "", auth ? auth : "", auth ? "\"" : "");
     assert(kl_ws_send_text(&peer->conn, req) == 0);
 }
@@ -143,7 +214,7 @@ static void test_tls_hub(const char *cert, const char *key) {
     assert(connect_peer(&recv_peer, &cfg, tls, "localhost") == 0);
     char hash[KL_CHAN_HASH_HEX_LEN + 1];
     assert(kl_channel_hash_hex("different channel", hash) == 0);
-    subscribe_peer(&recv_peer, "recv", hash, cfg.hub_auth);
+    register_peer(&recv_peer, "recv", hash, cfg.hub_auth);
     expect_text(&recv_peer, "\"code\":403");
     finish_peer(&recv_peer);
 
@@ -151,12 +222,12 @@ static void test_tls_hub(const char *cert, const char *key) {
     /* Without a channel allowlist the Hub must still require a password. */
     cfg.allowed_token_count = 0;
     assert(connect_peer(&send_peer, &cfg, tls, "localhost") == 0);
-    subscribe_peer(&send_peer, "send", hash, NULL);
+    register_peer(&send_peer, "send", hash, NULL);
     expect_text(&send_peer, "\"code\":403");
     finish_peer(&send_peer);
     assert(!g_channels);
     assert(connect_peer(&send_peer, &cfg, tls, "localhost") == 0);
-    subscribe_peer(&send_peer, "send", hash, cfg.hub_auth);
+    register_peer(&send_peer, "send", hash, cfg.hub_auth);
     expect_text(&send_peer, "\"peer_online\":false");
     finish_peer(&send_peer);
     assert(!g_channels);
@@ -164,16 +235,35 @@ static void test_tls_hub(const char *cert, const char *key) {
     cfg.allowed_token_count = 1;
     assert(connect_peer(&recv_peer, &cfg, tls, "127.0.0.1") == 0);
     assert(!kl_ws_send_frame(&recv_peer.conn, WS_OP_PING, NULL, 0));
-    subscribe_peer(&recv_peer, "recv", hash, cfg.hub_auth);
+    register_peer(&recv_peer, "recv", hash, cfg.hub_auth);
     expect_text(&recv_peer, "\"peer_online\":false");
     assert(connect_peer(&send_peer, &cfg, tls, "localhost") == 0);
-    subscribe_peer(&send_peer, "send", hash, cfg.hub_auth);
+    register_peer(&send_peer, "send", hash, cfg.hub_auth);
     expect_text(&send_peer, "\"peer_online\":true");
     expect_text(&recv_peer, "\"online\":true");
     uint8_t op, buf[64];
     assert(kl_ws_send_frame(&send_peer.conn, WS_OP_BINARY, (const uint8_t *)"hello", 5) == 0);
     assert(kl_ws_recv_msg(&recv_peer.conn, &op, buf, sizeof(buf)) == 5);
     assert(op == WS_OP_BINARY && !memcmp(buf, "hello", 5));
+
+    /* Use an allowed v2 ID and correct password on the same path. Version
+     * failures must leave the current pair intact, even for a replacement. */
+    const char *invalid_headers[] = {
+        "\"action\":\"subscribe\"", "\"action\":\"subscribe\",\"version\":2",
+        "\"action\":\"register\"", "\"action\":\"register\",\"version\":1",
+        "\"action\":\"register\",\"version\":3", "\"action\":\"register\",\"version\":\"2\"",
+        "\"action\":\"register\",\"version\":2,\"version\":2"
+    };
+    for (size_t i = 0; i < sizeof(invalid_headers) / sizeof(invalid_headers[0]); i++) {
+        char request[KL_REGISTRATION_MAX_BYTES + 1];
+        snprintf(request, sizeof(request),
+                 "{%s,\"role\":\"%s\",\"channel\":\"%s\",\"hub_auth\":\"%s\"}",
+                 invalid_headers[i], i % 2 ? "recv" : "send", hash, cfg.hub_auth);
+        assert(!connect_peer(&replacement, &cfg, tls, "localhost"));
+        assert(!kl_ws_send_text(&replacement.conn, request));
+        expect_text(&replacement, "\"code\":400");
+        finish_peer(&replacement);
+    }
 
     /* A denied registration must leave the established pair usable. */
     char wrong_auth[KL_HUB_AUTH_CAP];
@@ -182,7 +272,7 @@ static void test_tls_hub(const char *cert, const char *key) {
     const char *bad_auth[] = {NULL, "", wrong_auth};
     for (size_t i = 0; i < sizeof(bad_auth) / sizeof(bad_auth[0]); i++) {
         assert(connect_peer(&replacement, &cfg, tls, "localhost") == 0);
-        subscribe_peer(&replacement, i % 2 ? "recv" : "send", hash, bad_auth[i]);
+        register_peer(&replacement, i % 2 ? "recv" : "send", hash, bad_auth[i]);
         expect_text(&replacement, "\"code\":403");
         finish_peer(&replacement);
     }
@@ -191,7 +281,7 @@ static void test_tls_hub(const char *cert, const char *key) {
     assert(op == WS_OP_BINARY && !memcmp(buf, "ok", 2));
 
     assert(connect_peer(&replacement, &cfg, tls, "localhost") == 0);
-    subscribe_peer(&replacement, "send", hash, cfg.hub_auth);
+    register_peer(&replacement, "send", hash, cfg.hub_auth);
     expect_text(&replacement, "\"peer_online\":false");
     assert(kl_ws_recv_msg(&recv_peer.conn, &op, buf, sizeof(buf)) < 0);
     assert(kl_ws_recv_msg(&send_peer.conn, &op, buf, sizeof(buf)) < 0);
@@ -199,7 +289,81 @@ static void test_tls_hub(const char *cert, const char *key) {
     finish_peer(&send_peer);
     finish_peer(&replacement);
     assert(!g_channels);
+    /* Hold the low-water latch as if the receiver were unable to drain.
+     * The shortest supported agent watchdog fires after three seconds. */
+    assert(!connect_peer(&recv_peer, &cfg, tls, "localhost"));
+    register_peer(&recv_peer, "recv", hash, cfg.hub_auth);
+    expect_text(&recv_peer, "\"peer_online\":false");
+    assert(!connect_peer(&send_peer, &cfg, tls, "localhost"));
+    register_peer(&send_peer, "send", hash, cfg.hub_auth);
+    expect_text(&send_peer, "\"peer_online\":true");
+    expect_text(&recv_peer, "\"online\":true");
+    pthread_mutex_lock(&g_hub_mu);
+    hub_client_t *sink = g_channels->receiver;
+    pthread_mutex_lock(&sink->q_mu);
+    sink->peer_waiting = true;
+    pthread_mutex_unlock(&sink->q_mu);
+    wake_client(g_channels->sender);
+    pthread_mutex_unlock(&g_hub_mu);
+    for (int i = 0; i < 2; i++) {
+        int64_t start = kl_now_ms();
+        expect_text(&send_peer, "\"type\":\"pong\"");
+        assert(kl_now_ms() - start < 3000);
+    }
+    finish_peer(&recv_peer);
+    finish_peer(&send_peer);
+    assert(!g_channels);
     SSL_CTX_free(tls);
+}
+
+/* Exercise the actual queue limits, control priority and low-water wakeup. */
+static void test_hub_backpressure(size_t len, int frames) {
+    hub_client_t source = {0};
+    hub_client_t *sink = calloc(1, sizeof(*sink));
+    int fd[2], size = 4096;
+    assert(sink && !g_channels);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    assert(!setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    assert(!kl_set_nonblocking(fd[0], true) && !kl_set_nonblocking(fd[1], true));
+    sink->conn.fd = fd[0];
+    assert(!pthread_mutex_init(&sink->q_mu, NULL));
+    assert(!pipe(source.wake_pipe) && !pipe(sink->wake_pipe));
+    assert(!kl_set_nonblocking(sink->wake_pipe[1], true));
+    assert(!kl_set_nonblocking(source.wake_pipe[0], true));
+    hub_channel_t channel = {.sender = &source, .receiver = sink};
+    g_channels = &channel;
+    uint8_t data[KL_MAX_WS_FRAME] = {0};
+    for (int i = 0; i < frames; i++) {
+        assert(peer_has_room(&source));
+        relay_frame(&source, data, len);
+    }
+    assert(!peer_has_room(&source) && sink->peer_waiting && !sink->closing);
+    client_enqueue_ctrl(sink, "ok", true);
+    assert(!hub_pump_tx(sink));
+    assert(read(fd[1], data, 4) == 4 && !memcmp(data, "\x81\x02ok", 4));
+    assert(sink->q_count < frames && sink->peer_waiting);
+    assert(!peer_has_room(&source));
+    assert(read(source.wake_pipe[0], data, 1) < 0 && errno == EAGAIN);
+    while (sink->peer_waiting) {
+        while (read(fd[1], data, sizeof(data)) > 0) {}
+        assert(!hub_pump_tx(sink));
+    }
+    assert(sink->q_count <= KL_HUB_RESUME_FRAMES && sink->q_bytes <= KL_HUB_RESUME_BYTES);
+    assert(read(source.wake_pipe[0], data, 1) == 1 && peer_has_room(&source));
+    assert(!sink->closing);
+    g_channels = NULL;
+    kl_ws_close(&sink->conn);
+    client_destroy(sink);
+    close(fd[1]);
+    close(source.wake_pipe[0]);
+    close(source.wake_pipe[1]);
+}
+
+static int flush_agent_queue_test(agent_t *ag, kl_ws_conn_t *conn) {
+    uint8_t drain[64];
+    while (read(ag->wake_pipe[0], drain, sizeof(drain)) > 0) {}
+
+    return agent_pump_tx(ag, conn);
 }
 
 static int next_command(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx,
@@ -207,7 +371,7 @@ static int next_command(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx,
     struct pollfd fds[] = {{ag->wake_pipe[0], POLLIN, 0}, {rx->fd, POLLIN, 0}};
     for (;;) {
         assert(poll(fds, 2, 3000) > 0);
-        if (fds[0].revents & POLLIN) assert(flush_agent_queue(ag, tx) == 0);
+        if (fds[0].revents & POLLIN) assert(flush_agent_queue_test(ag, tx) == 0);
         if (fds[1].revents & POLLIN) break;
     }
     uint8_t op, buf[KL_MAX_WS_FRAME];
@@ -279,7 +443,8 @@ static void *read_paused_stream(void *arg) {
     return NULL;
 }
 
-static void test_local_deadline(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx) {
+static void test_local_deadline(agent_t *ag, kl_config_t *cfg, kl_ws_conn_t *tx, kl_ws_conn_t *rx) {
+    cfg->local_stall_sec = 1;
     int app[2];
     kl_stream_t *s = make_local_stream(ag, app);
     uint8_t data[KL_MAX_PAYLOAD] = {0};
@@ -288,12 +453,182 @@ static void test_local_deadline(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx)
     feed_command(ag, KL_CMD_DATA, s->id, "one queued frame");
     int64_t start = kl_now_ms();
     pump_stream(ag, s, app[1]);
-    assert(kl_now_ms() - start >= KL_LOCAL_STALL_MS && s->closed && !ag->session_failed);
+    assert(kl_now_ms() - start >= 950 && s->closed && s->reset_on_close && !ag->session_failed);
     uint8_t cmd;
     uint32_t sid;
     assert(!next_command(ag, tx, rx, &cmd, &sid, data) && cmd == KL_CMD_CLOSE && sid == s->id);
     stream_release(ag, s);
     close(app[0]);
+    cfg->local_stall_sec = 0;
+}
+
+static void feed_window(agent_t *ag, uint32_t sid, uint32_t delta) {
+    uint8_t payload[4] = {
+        (uint8_t)((delta >> 24) & 0xFF),
+        (uint8_t)((delta >> 16) & 0xFF),
+        (uint8_t)((delta >> 8)  & 0xFF),
+        (uint8_t)(delta & 0xFF)
+    };
+    uint8_t buf[KL_MAX_WS_FRAME];
+    int n = kl_frame_seal(&ag->crypto, KL_CMD_WINDOW, sid, payload, 4, buf, sizeof(buf));
+    assert(n > 0 && handle_mux_frame(ag, buf, (size_t)n) == 0);
+}
+
+static void test_window_lifetime(agent_t *ag) {
+    int app[2];
+    uint8_t byte;
+    kl_stream_t *s = make_local_stream(ag, app);
+    assert(!agent_send_window(ag, s, 1));
+    assert(ag->win_head == s);
+    stream_release(ag, s);
+    /* A queued credit must never delay FIN or hold a retired stream alive. */
+    assert(!ag->win_head && !ag->win_tail);
+    assert(recv(app[0], &byte, 1, MSG_DONTWAIT) == 0);
+    close(app[0]);
+}
+
+static void test_window_limits(agent_t *ag) {
+    int app[2];
+    kl_stream_t *s = make_local_stream(ag, app);
+    uint8_t data[KL_MAX_PAYLOAD] = {0}, wire[KL_MAX_WS_FRAME];
+    for (unsigned n = 0; n < KL_LOCAL_BUFFER_SIZE; n += sizeof(data)) {
+        int len = kl_frame_seal(&ag->crypto, KL_CMD_DATA, s->id, data, sizeof(data), wire, sizeof(wire));
+        assert(len > 0 && !handle_mux_frame(ag, wire, (size_t)len));
+    }
+    assert(!s->closed && s->produced == KL_LOCAL_BUFFER_SIZE);
+    /* Local writes free buffer space before the peer receives more credit. */
+    s->consumed = KL_MAX_PAYLOAD;
+    assert(!agent_send_window(ag, s, KL_MAX_PAYLOAD));
+    assert(!s->recv_window);
+    int fd[2], size = 4096;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    kl_ws_conn_t blocked = {.fd = fd[0], .is_client = true};
+    assert(!setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    assert(!kl_set_nonblocking(fd[0], true));
+    while (write(fd[0], data, sizeof(data)) > 0) {}
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    assert(!agent_pump_tx(ag, &blocked) && kl_ws_nb_tx_pending(&blocked));
+    assert(!s->recv_window);
+    feed_command(ag, KL_CMD_DATA, s->id, "x");
+    assert(s->closed && s->reset_on_close && !ag->session_failed);
+    stream_release(ag, s);
+    close(app[0]);
+    assert(!kl_set_nonblocking(fd[1], true));
+    while (read(fd[1], data, sizeof(data)) > 0) {}
+    assert(!agent_pump_tx(ag, &blocked) && !kl_ws_nb_tx_pending(&blocked));
+    kl_ws_close(&blocked);
+    close(fd[1]);
+    clear_agent_queue(ag);
+
+    /* A stream cannot complete before OPEN_OK or receive data after EOF. */
+    for (int opened = 0; opened <= 1; opened++) {
+        s = make_local_stream(ag, app);
+        s->open_ok = opened;
+        feed_command(ag, KL_CMD_EOF, s->id, "");
+        if (opened) {
+            assert(s->remote_eof && !s->closed);
+            feed_command(ag, KL_CMD_DATA, s->id, "late");
+        }
+        assert(s->closed && s->reset_on_close && !s->produced && !ag->session_failed);
+        stream_release(ag, s);
+        close(app[0]);
+        clear_agent_queue(ag);
+    }
+
+    const uint32_t invalid[] = {0, 1, UINT32_MAX};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        s = make_local_stream(ag, app);
+        feed_window(ag, s->id, invalid[i]);
+        assert(s->closed && s->reset_on_close && !ag->session_failed);
+        stream_release(ag, s);
+        close(app[0]);
+        clear_agent_queue(ag);
+    }
+}
+
+static void test_window_flow_control(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx) {
+    int app[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, app) == 0);
+    assert(start_worker(ag, app[1], NULL));
+    uint8_t cmd, data[KL_MAX_PAYLOAD];
+    uint32_t sid, id;
+    assert(next_command(ag, tx, rx, &cmd, &sid, data) == 0 && cmd == KL_CMD_OPEN);
+    /* Constrain send_window to 16 bytes and write 64 bytes from the local app. */
+    kl_stream_t *s = stream_find_ref(ag, sid);
+    assert(s);
+    atomic_store_explicit(&s->send_window, 16, memory_order_release);
+    feed_command(ag, KL_CMD_OPEN_OK, sid, "");
+    char msg[64];
+    for (int i = 0; i < 64; i++) msg[i] = (char)('A' + (i % 26));
+    assert(write(app[0], msg, sizeof(msg)) == (ssize_t)sizeof(msg));
+
+    int n = next_command(ag, tx, rx, &cmd, &id, data);
+    assert(n == 16 && cmd == KL_CMD_DATA && id == sid && !memcmp(data, msg, 16));
+    assert(atomic_load_explicit(&s->send_window, memory_order_acquire) == 0);
+
+    /* Grant 48 bytes of window credit -> remaining 48 bytes must arrive immediately. */
+    feed_window(ag, sid, 48);
+    n = next_command(ag, tx, rx, &cmd, &id, data);
+    assert(n == 48 && cmd == KL_CMD_DATA && id == sid && !memcmp(data, msg + 16, 48));
+
+    /* Send 512-byte medium payloads (may probabilistically split into 2 DATA frames)
+     * and verify exact byte-for-byte reassembly and window accounting. */
+    feed_window(ag, sid, 64);
+    uint8_t med[512], reassembled[512];
+    for (size_t i = 0; i < sizeof(med); i++) med[i] = (uint8_t)(i * 13 + 5);
+    for (int round = 0; round < 8; round++) {
+        feed_window(ag, sid, (uint32_t)sizeof(med));
+        assert(write(app[0], med, sizeof(med)) == (ssize_t)sizeof(med));
+        size_t got_med = 0;
+        while (got_med < sizeof(med)) {
+            int piece = next_command(ag, tx, rx, &cmd, &id, data);
+            assert(piece > 0 && cmd == KL_CMD_DATA && id == sid);
+            assert(got_med + (size_t)piece <= sizeof(med));
+            memcpy(reassembled + got_med, data, (size_t)piece);
+            got_med += (size_t)piece;
+        }
+        assert(!memcmp(med, reassembled, sizeof(med)));
+    }
+
+    /* Deliver KL_WINDOW_THRESH_MAX bytes inbound and verify KL_CMD_WINDOW is emitted. */
+    uint8_t chunk[KL_MAX_PAYLOAD], frame[KL_MAX_WS_FRAME];
+    memset(chunk, 0x5A, sizeof(chunk));
+    unsigned fed = 0;
+    while (fed < KL_WINDOW_THRESH_MAX) {
+        int flen = kl_frame_seal(&ag->crypto, KL_CMD_DATA, sid, chunk, sizeof(chunk), frame, sizeof(frame));
+        assert(flen > 0 && handle_mux_frame(ag, frame, (size_t)flen) == 0);
+        fed += sizeof(chunk);
+    }
+    uint8_t drain[KL_MAX_PAYLOAD];
+    unsigned got = 0;
+    while (got < fed) {
+        ssize_t r = recv(app[0], drain, sizeof(drain), 0);
+        assert(r > 0);
+        got += (unsigned)r;
+    }
+    n = next_command(ag, tx, rx, &cmd, &id, data);
+    assert(n == 4 && cmd == KL_CMD_WINDOW && id == sid);
+    uint32_t credit = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                      ((uint32_t)data[2] << 8)  | (uint32_t)data[3];
+    assert(credit >= KL_WINDOW_THRESH_MIN && credit <= fed);
+
+    /* Return credit for the final medium payload, then finish cleanly. */
+    feed_window(ag, sid, 64);
+    stream_unref(s);
+    assert(shutdown(app[0], SHUT_WR) == 0);
+    /* A final local write may race the first WINDOW and yield a second one. */
+    while ((n = next_command(ag, tx, rx, &cmd, &id, data)) > 0) {
+        assert(cmd == KL_CMD_WINDOW && id == sid && n == 4);
+        uint32_t extra = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                         ((uint32_t)data[2] << 8) | data[3];
+        assert(extra && extra <= fed - credit);
+        credit += extra;
+    }
+    assert(n == 0 && cmd == KL_CMD_EOF && id == sid);
+    feed_command(ag, KL_CMD_EOF, sid, "");
+    assert(read(app[0], data, 1) == 0);
+    close(app[0]);
+    wait_for_workers(ag);
 }
 
 static void test_receiver_worker(bool test_isolation) {
@@ -357,9 +692,14 @@ static void test_receiver_worker(bool test_isolation) {
         close(pump.gate[1]);
         assert(!pthread_join(reader, NULL));
         assert(paused->consumed == paused->produced && !paused->reset_on_close);
+        /* Paused stream wrote PAUSED_FRAMES * 16 KiB = 256 KiB; with remote_eof already set,
+         * no redundant WINDOW update is needed before EOF. */
         assert(!next_command(&ag, &tx, &rx, &cmd, &id, data) && cmd == KL_CMD_EOF && id == paused->id);
         stream_release(&ag, paused);
-        test_local_deadline(&ag, &tx, &rx);
+        test_window_lifetime(&ag);
+        test_window_limits(&ag);
+        test_window_flow_control(&ag, &tx, &rx);
+        test_local_deadline(&ag, &cfg, &tx, &rx);
     }
     if (half_closed) {
         assert(read(app[0], data, 1) == 0);
@@ -369,8 +709,12 @@ static void test_receiver_worker(bool test_isolation) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, app) == 0);
     assert(start_worker(&ag, app[1], NULL));
     assert(next_command(&ag, &tx, &rx, &cmd, &sid, data) == 0 && cmd == KL_CMD_OPEN);
+    kl_stream_t *aborted = stream_find_ref(&ag, sid);
+    assert(aborted);
     stream_close_all(&ag);
     wait_for_workers(&ag);
+    assert(aborted->reset_on_close);
+    stream_unref(aborted);
     assert(read(app[0], data, 1) == 0);
     close(app[0]);
     kl_ws_close(&tx);
@@ -401,6 +745,15 @@ static void test_addresses(void) {
 static void test_authenticated_frames(void) {
     kl_crypto_t sender, other;
     assert(kl_crypto_init(&sender, "frame test", KL_MAX_PADDING) == 0);
+    /* Independent SHA-256 / HKDF test vector for the v2 domain labels. */
+    assert(!strcmp(sender.channel_hash, "1d819f2065a11afefdcfc0ad750e754d6b8eb7630cc448acad0a828775fd723c"));
+    static const uint8_t key[KL_KEY_LEN] = {
+        0xf0, 0x97, 0xb9, 0x22, 0x5b, 0x54, 0xe4, 0xb0,
+        0xdb, 0xdf, 0x12, 0x85, 0x38, 0x28, 0xad, 0xb6,
+        0x56, 0x49, 0x0d, 0x6a, 0x6c, 0xe9, 0xf3, 0x29,
+        0xf3, 0xcf, 0xeb, 0x2c, 0x93, 0xdb, 0xd5, 0x00
+    };
+    assert(!memcmp(sender.key, key, sizeof(key)));
     assert(kl_crypto_init(&other, "different key", 0) == 0);
     uint8_t input[KL_MAX_PAYLOAD], sealed[KL_MAX_WS_FRAME], output[KL_MAX_PAYLOAD];
     for (size_t i = 0; i < sizeof(input); i++) input[i] = (uint8_t)i;
@@ -428,9 +781,12 @@ static void test_control_messages(void) {
     char response[] = " { \"peer_online\" : true, \"status\" : \"ok\", \"ts\": 123 }\r\n";
     kl_control_t msg;
     assert(kl_control_parse(response, sizeof(response) - 1, &msg));
+    assert(msg.version == -1);
     assert(msg.status && !strcmp(msg.status, "ok") && msg.peer_online == 1 && msg.online == -1);
 
     const char *bad[] = {
+        "{\"version\":true}", "{\"version\":-1}", "{\"version\":02}",
+        "{\"version\":4294967298}", "{\"version\":2.0}", "{\"version\":2,\"version\":1}",
         "{\"online\":false,\"online\":true}", "{\"online\":\"false\"}",
         "{\"type\":\"peer\"} extra", "{\"online\" false}", "{\"type\":\"peer\",}",
         "{\"status\":true}", "{\"role\":\"recv}", "{\"ts\":01}"
@@ -496,9 +852,26 @@ static void test_accept_recovery(void) {
     int64_t start = kl_now_ms();
     int server = kl_tcp_accept(listener);
     assert(server >= 0 && accept_failures == 0 && kl_now_ms() - start >= 190);
-    close(server);
-    close(client);
     close(listener);
+
+    /* No new credit will arrive after the local application aborts. The
+     * worker must report CLOSE even while it cannot read another byte. */
+    agent_t ag = {.mu = PTHREAD_MUTEX_INITIALIZER, .q_cv = PTHREAD_COND_INITIALIZER,
+                  .ws_connected = true, .peer_online = true};
+    assert(!pipe(ag.wake_pipe));
+    assert(!kl_set_nonblocking(server, true));
+    kl_stream_t *s = stream_create(&ag, 0, server);
+    assert(s);
+    s->send_window = 0;
+    reset_and_close_fd(client);
+    pump_stream(&ag, s, server);
+    assert(s->closed && s->reset_on_close && ag.ctrl_count == 1 && !ag.session_failed);
+    stream_release(&ag, s);
+    clear_agent_queue(&ag);
+    close(ag.wake_pipe[0]);
+    close(ag.wake_pipe[1]);
+    pthread_cond_destroy(&ag.q_cv);
+    pthread_mutex_destroy(&ag.mu);
 }
 
 int main(int argc, char **argv) {
@@ -518,12 +891,16 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     alarm(45);
     kl_log_set_level(KL_LOG_ERROR);
+    assert(next_heartbeat_delay_ms(120000) < KL_HUB_IDLE_TIMEOUT_MS);
     test_authenticated_frames();
     test_control_messages();
     test_allowlist();
     test_write_deadline();
     test_addresses();
     test_frames();
+    test_nb_frames();
+    test_hub_backpressure(1, KL_HUB_QUEUE_FRAMES);
+    test_hub_backpressure(KL_MAX_WS_FRAME, KL_HUB_QUEUE_BYTES / KL_MAX_WS_FRAME);
     test_tls_hub(argv[1], argv[2]);
     test_receiver_worker(false);
     puts("Frame, verified TLS, Hub pairing and receiver worker tests passed.");

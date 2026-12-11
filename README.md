@@ -10,7 +10,7 @@ The same binary runs all three roles.
 | Hub (`hub`) | Pairs the two agents by channel and relays their encrypted traffic. Both agents connect out to the Hub. |
 | Sender (`send`) | Connects to the target service when a local application opens a connection through the Receiver. |
 
-Multiple TCP connections share the tunnel. Each supports TCP half-close, so a client can finish sending a request and still read the reply. A local application that stops reading its stream can have that stream reset while others continue. If the Hub connection goes down, the agents reconnect automatically. Applications can open new connections once the agents pair again. Existing connections end with the old session.
+Multiple TCP connections share the tunnel. Each supports TCP half-close, so a client can finish sending a request and still read the reply. If a local application stops reading, the tunnel pauses that stream while others continue. By default it waits for the application to resume. Set `--local-stall` on the affected agent to reset the stream after a specified number of seconds without local write progress. If the Hub connection goes down, the agents reconnect automatically. Applications can open new connections once the agents pair again. Existing connections end with the old session.
 
 ## Build
 
@@ -36,8 +36,8 @@ For this single-user loopback demo, choose a disposable Hub password and set `KR
 
 ```sh
 ./kreamlink hub -l 127.0.0.1:8080
-./kreamlink recv --insecure -u ws://127.0.0.1:8080/api/v1/stream -l 127.0.0.1:18080
-./kreamlink send --insecure -u ws://127.0.0.1:8080/api/v1/stream -t 127.0.0.1:8000
+./kreamlink recv --insecure -u ws://127.0.0.1:8080/api/v2/stream -l 127.0.0.1:18080
+./kreamlink send --insecure -u ws://127.0.0.1:8080/api/v2/stream -t 127.0.0.1:8000
 ```
 
 Open `http://127.0.0.1:18080/` in your browser. The Receiver forwards the request through the tunnel to the preview server, and the page displays **Documentation preview**.
@@ -48,8 +48,14 @@ Use your service manager's secret injection to set the environment variables. Fo
 
 Set both agents to the same reachable `wss://` Hub URL and the same high-entropy channel secret. Set the Receiver's listen address on the application machine and the Sender's target address as seen from the Sender. Each role accepts a configuration file, for example `./kreamlink -c examples/agent-recv.yaml`. See the [Hub](examples/hub.yaml), [Receiver](examples/agent-recv.yaml), and [Sender](examples/agent-send.yaml) examples.
 
-Agents require verified WSS by default, including on shared machines. Only the explicit `--insecure` test option permits plain WS or unverified WSS on a numeric loopback address. When upgrading an existing installation, update the Hub and both agents together and configure the password on all three.
+Agents require verified WSS by default, including on shared machines. Only the explicit `--insecure` test option permits plain WS or unverified WSS on a numeric loopback address.
 
-Use your existing HTTPS endpoint for the public WSS URL. The Hub accepts a standard HTTP/1.1 WebSocket upgrade on its configured path and checks the registration password after the upgrade. HTTPS termination belongs to the deployment. Direct TLS is also available with `--tls-cert` and `--tls-key`. The agents use the channel secret for end-to-end encryption. If the Hub restricts pairing with `allowed_tokens`, use derived channel IDs to keep the secret off the Hub. Protocol v1 allows an active relay to replay previously authenticated frames.
+Use your existing HTTPS endpoint for the public WSS URL. The Hub accepts a standard HTTP/1.1 WebSocket upgrade on its configured path and checks the registration password after the upgrade. HTTPS termination belongs to the deployment. Direct TLS is also available with `--tls-cert` and `--tls-key`. The agents use the channel secret for end-to-end encryption. If the Hub restricts pairing with `allowed_tokens`, use derived channel IDs to keep the secret off the Hub. Protocol v2 allows an active relay to replay previously authenticated frames.
 
-For wire formats and interoperability, see the [v1 protocol specification](docs/protocol-v1.md). For repository layout, implementation guidance, and tests, see [AGENTS.md](AGENTS.md).
+## Upgrading to protocol v2
+
+Update the Hub, Receiver and Sender together. Mixed v1 and v2 endpoints cannot register, even on the same WebSocket path. The new default is `/api/v2/stream`. Update both Hub URLs and any proxy route, or keep a matching custom path on all three roles.
+
+You can keep the Hub password and channel secret. If the Hub uses precomputed channel IDs in `allowed_tokens`, [regenerate each v2 ID](docs/protocol-v2.md#channel-id-and-encryption-key) from its channel secret before restarting the Hub. The old IDs cannot be converted directly.
+
+For wire formats and interoperability, see the [v2 protocol specification](docs/protocol-v2.md). For repository layout, implementation guidance, and tests, see [AGENTS.md](AGENTS.md).
