@@ -12,5 +12,7 @@ listen: "127.0.0.1:10022"
 heartbeat: 15
 wait_peer_ms: 5000
 padding_max: 384
-# Reset a stream after this many seconds without local write progress.
-local_stall_sec: 0  # Disabled by default
+# After a full-pool refusal, consider writers blocked for at least this long.
+full_stall_sec: 120  # 0 disables automatic reclamation
+# A positive value overrides full_stall_sec and applies at any load.
+local_stall_sec: 0
