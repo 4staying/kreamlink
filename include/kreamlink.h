@@ -9,7 +9,7 @@
 #include <openssl/ssl.h>
 
 /* Version */
-#define KREAMLINK_VERSION "0.1.0"
+#define KREAMLINK_VERSION "2.1"
 #define KL_PROTOCOL_VERSION 2
 #define KL_REGISTER_ACTION "register"
 #define KL_DEFAULT_WS_PATH "/api/v2/stream"

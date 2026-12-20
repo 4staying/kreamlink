@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define VERSION_BANNER "kreamlink V" KREAMLINK_VERSION " (protocol v%d)"
+
 atomic_int kl_stop_requested = 0;
 
 static void handle_signal(int sig) {
@@ -19,7 +21,7 @@ static void handle_signal(int sig) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-        "kreamlink v%s (protocol v%d) - Minimalist WSS Reverse Tunnel & E2EE Relay (Linux / macOS)\n\n"
+        VERSION_BANNER " - Minimalist WSS Reverse Tunnel & E2EE Relay (Linux / macOS)\n\n"
         "Usage:\n"
         "  %s -c <config.yaml> [overrides...]\n"
         "  %s hub  [-l 127.0.0.1:8080] [--path " KL_DEFAULT_WS_PATH "] [--tls-cert C --tls-key K]\n"
@@ -45,8 +47,9 @@ static void print_usage(const char *prog) {
         "      --padding <bytes>     Max random padding bytes 0..1024 (default: 384)\n"
         "      --local-stall <sec>   Optional local write-stall reset timeout (default: 0 = off)\n"
         "  -v, --verbose             Enable debug logging\n"
-        "  -h, --help                Show this help message\n",
-        KREAMLINK_VERSION, KL_PROTOCOL_VERSION, prog, prog, prog, prog);
+        "  -V, --version             Show program and protocol versions\n"
+        "  -h, -H, --help            Show this help message\n",
+        KL_PROTOCOL_VERSION, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -104,6 +107,7 @@ int main(int argc, char **argv) {
         {"padding",     required_argument, NULL, OPT_PADDING},
         {"local-stall", required_argument, NULL, OPT_LOCAL_STALL},
         {"verbose",     no_argument,       NULL, 'v'},
+        {"version",     no_argument,       NULL, 'V'},
         {"help",        no_argument,       NULL, 'h'},
         {0, 0, 0, 0}
     };
@@ -114,7 +118,7 @@ int main(int argc, char **argv) {
     sub_argv[0] = argv[0];
 
     int opt;
-    while ((opt = getopt_long(sub_argc, sub_argv, "c:l:u:k:t:vh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(sub_argc, sub_argv, "c:l:u:k:t:vVhH", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'c':
                 if (kl_config_load_yaml(&cfg, optarg) != 0) return 1;
@@ -167,7 +171,11 @@ int main(int argc, char **argv) {
             case 'v':
                 cfg.log_level = KL_LOG_DEBUG;
                 break;
+            case 'V':
+                printf(VERSION_BANNER "\n", KL_PROTOCOL_VERSION);
+                return 0;
             case 'h':
+            case 'H':
                 print_usage(argv[0]);
                 return 0;
             default:
@@ -184,13 +192,14 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.mode == KL_MODE_NONE) {
-        fprintf(stderr, "Error: must specify mode (hub, recv, send) or -c <config.yaml>\n\n");
         print_usage(argv[0]);
+        fprintf(stderr, "\nError: must specify mode (hub, recv, send) or -c <config.yaml>\n");
         return 1;
     }
 
     if (kl_load_credentials(&cfg) != 0) return 1;
     kl_log_set_level(cfg.log_level);
+    KL_INFO(VERSION_BANNER, KL_PROTOCOL_VERSION);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, handle_signal);

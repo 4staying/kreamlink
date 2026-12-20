@@ -217,6 +217,10 @@ echo "[5/7] Starting Sender, testing concurrent E2EE streams + Sender disconnect
 env -u KREAMLINK_HUB_PASSWORD "$BIN" send -c "$TMPDIR/agent.yaml" --insecure -u ws://127.0.0.1:19080/api/v2/stream -t 127.0.0.1:19222 --subprotocol kream.v2 >"$TMPDIR/send.log" 2>&1 &
 SEND_PID=$!
 wait_log "$SEND_PID" "$TMPDIR/send.log" "Connected to Hub"
+version=$("$BIN" --version)
+for role in hub recv send; do
+    grep -Fq -- "$version" "$TMPDIR/$role.log"
+done
 wait_tunnel 19122
 
 python3 -c '
