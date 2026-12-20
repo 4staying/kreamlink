@@ -6,6 +6,18 @@ bin=${1:-./kreamlink}
 core=${2:-./tests/test_core}
 unset KREAMLINK_HUB_PASSWORD KREAMLINK_CHANNEL
 umask 077
+
+# All help and version queries work before credentials are loaded.
+version=$("$bin" --version)
+[[ $version == 'kreamlink V2.1 (protocol v2)' ]]
+[[ $("$bin" -V) == "$version" ]]
+for flag in -h -H --help; do
+    "$bin" "$flag" >"$tmp/help" 2>&1
+    [[ $(head -n 1 "$tmp/help") == "$version - "* ]]
+done
+if "$bin" >"$tmp/usage" 2>&1; then exit 1; fi
+[[ $(head -n 1 "$tmp/usage") == "$version - "* ]]
+
 printf 'test-password\n' > "$tmp/password"
 printf 'test-channel\r\n' > "$tmp/channel"
 chmod 400 "$tmp/channel"
