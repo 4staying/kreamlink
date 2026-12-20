@@ -170,17 +170,18 @@ static int connect_peer(test_peer_t *peer, const kl_config_t *cfg, SSL_CTX *tls,
     return ws_connect_fd(&peer->conn, fd[0], &url, cfg, 3000);
 }
 
-static void expect_text(test_peer_t *peer, const char *expected) {
+static int expect_text(test_peer_t *peer, const char *expected) {
     uint8_t op, buf[256];
     int n = kl_ws_recv_msg(&peer->conn, &op, buf, sizeof(buf) - 1);
     assert(n > 0 && op == WS_OP_TEXT);
     buf[n] = 0;
     assert(strstr((char *)buf, expected));
-    if (strstr((char *)buf, "\"status\":\"ok\"")) {
-        kl_control_t reply;
-        assert(kl_control_parse((char *)buf, (size_t)n, &reply));
+    kl_control_t reply;
+    assert(kl_control_parse((char *)buf, (size_t)n, &reply));
+    if (reply.status && !strcmp(reply.status, "ok")) {
         assert(reply.version == 2 && reply.authenticated == 1);
     }
+    return reply.relay_probe;
 }
 
 static void register_peer(test_peer_t *peer, const char *role, const char *channel, const char *auth) {
@@ -289,6 +290,27 @@ static void test_tls_hub(const char *cert, const char *key) {
     finish_peer(&send_peer);
     finish_peer(&replacement);
     assert(!g_channels);
+    /* Both agents must opt in. Check the reply and peer notification. */
+    for (unsigned offers = 0; offers < 4; offers++) {
+        test_peer_t *peers[] = {&recv_peer, &send_peer};
+        for (unsigned i = 0; i < 2; i++) {
+            char request[KL_REGISTRATION_MAX_BYTES + 1];
+            assert(!connect_peer(peers[i], &cfg, tls, "localhost"));
+            snprintf(request, sizeof(request),
+                     "{\"action\":\"register\",\"version\":2,\"role\":\"%s\","
+                     "\"channel\":\"%s\",\"hub_auth\":\"%s\"%s}",
+                     i ? "send" : "recv", hash, cfg.hub_auth,
+                     (offers & (1u << i)) ? ",\"relay_probe\":true" : "");
+            assert(!kl_ws_send_text(&peers[i]->conn, request));
+            if (!i) assert(expect_text(peers[i], "\"peer_online\":false") == -1);
+        }
+        int expected = offers == 3 ? 1 : -1;
+        assert(expect_text(&send_peer, "\"peer_online\":true") == expected);
+        assert(expect_text(&recv_peer, "\"online\":true") == expected);
+        finish_peer(&recv_peer);
+        finish_peer(&send_peer);
+        assert(!g_channels);
+    }
     /* Hold the low-water latch as if the receiver were unable to drain.
      * The shortest supported agent watchdog fires after three seconds. */
     assert(!connect_peer(&recv_peer, &cfg, tls, "localhost"));
@@ -487,6 +509,217 @@ static void test_window_lifetime(agent_t *ag) {
     close(app[0]);
 }
 
+static void expect_queued(agent_t *ag, uint8_t cmd, uint32_t id) {
+    uint8_t wire[KL_MAX_WS_FRAME], payload[KL_MAX_PAYLOAD], op, actual;
+    size_t len;
+    uint32_t sid;
+    assert(agent_pop_next_frame(ag, &op, wire, sizeof(wire), &len) == 1 && op == WS_OP_BINARY);
+    int n = kl_frame_open(&ag->crypto, wire, len, &actual, &sid, payload, sizeof(payload));
+    assert(n >= 0 && actual == cmd && sid == id);
+    if (actual == KL_CMD_PROBE) {
+        assert(ag->relay.probe == PROBE_WRITING);
+        probe_flushed(&ag->relay, kl_now_ms());
+    }
+}
+
+static void test_blocked_probe(agent_t *ag) {
+    int fd[2], size = 4096;
+    uint8_t data[KL_MAX_PAYLOAD] = {0};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    assert(!setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    assert(!kl_set_nonblocking(fd[0], true) && !kl_set_nonblocking(fd[1], true));
+    kl_ws_conn_t conn = {.fd = fd[0], .is_client = true};
+    while (write(fd[0], data, sizeof(data)) > 0) {}
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    ag->relay = (relay_flow_t){.enabled = true, .probe = PROBE_DUE};
+    bool failed;
+    assert(agent_has_tx_work(ag, &conn, &failed) && !failed);
+    assert(!agent_pump_tx(ag, &conn) && kl_ws_nb_tx_pending(&conn));
+    assert(ag->relay.probe == PROBE_WRITING);
+    assert(!ag->relay.outstanding && !ag->relay.last_progress_ms);
+    assert(!relay_stalled(&ag->relay, 100000, 0, 3000, 90000));
+    assert(accept_probe_ack(&ag->relay, 1, kl_now_ms()) < 0);
+    while (read(fd[1], data, sizeof(data)) > 0) {}
+    int64_t resume = kl_now_ms();
+    assert(!agent_pump_tx(ag, &conn) && !kl_ws_nb_tx_pending(&conn));
+    assert(ag->relay.probe == PROBE_IDLE && ag->relay.outstanding == 1);
+    assert(ag->relay.last_progress_ms >= resume);
+    feed_command(ag, KL_CMD_PROBE_ACK, 1, "");
+    assert(!ag->relay.outstanding);
+    kl_ws_close(&conn);
+    close(fd[1]);
+    clear_agent_queue(ag);
+}
+
+/* One 64 KiB batch takes more than three seconds at 16 KB/s. Verify both
+ * deadlines without making the test wait for a real 90 second timeout. */
+static void test_probe_deadlines(void) {
+    relay_flow_t flow = {.enabled = true, .bytes_since_probe = KL_PROBE_INTERVAL_BYTES};
+    probe_flushed(&flow, 1000);
+    assert(!relay_stalled(&flow, 4000, 1000, 3000, 90000));
+    assert(!relay_stalled(&flow, 90999, 1000, 3000, 90000));
+    assert(relay_stalled(&flow, 91000, 90999, 3000, 90000));
+    assert(!accept_probe_ack(&flow, 1, 92000));
+    assert(!flow.pending_batch_bytes);
+
+    probe_flushed(&flow, 93000);
+    assert(!relay_stalled(&flow, 95999, 92000, 3000, 90000));
+    assert(relay_stalled(&flow, 96000, 92000, 3000, 90000));
+    assert(!relay_stalled(&flow, 96000, 95000, 3000, 90000));
+    assert(relay_stalled(&flow, 183000, 182999, 3000, 90000));
+    assert(!accept_probe_ack(&flow, 2, 184000));
+
+    /* A heartbeat may follow a partial final batch. Half a batch gets
+     * half the grace between the 3s and 90s deadlines. */
+    flow.bytes_since_probe = KL_PROBE_INTERVAL_BYTES / 2;
+    probe_flushed(&flow, 185000);
+    assert(!relay_stalled(&flow, 231499, 184000, 3000, 90000));
+    assert(relay_stalled(&flow, 231500, 184000, 3000, 90000));
+    flow.bytes_since_probe = KL_PROBE_INTERVAL_BYTES + 1;
+    probe_flushed(&flow, 232000);
+    assert(!accept_probe_ack(&flow, 3, 233000));
+    assert(!relay_stalled(&flow, 322999, 184000, 3000, 90000));
+    assert(relay_stalled(&flow, 323000, 184000, 3000, 90000));
+    assert(!accept_probe_ack(&flow, 4, 324000));
+    assert(!flow.pending_batch_bytes);
+}
+
+static void wait_for_tx_pause(kl_stream_t *s) {
+    int64_t deadline = kl_now_ms() + 2000;
+    while (!s->tx_paused && kl_now_ms() < deadline) poll(NULL, 0, 1);
+    assert(s->tx_paused);
+}
+
+static void test_full_duplex_queue(agent_t *ag, kl_ws_conn_t *tx, kl_ws_conn_t *rx) {
+    int app[2];
+    uint8_t cmd, data[KL_MAX_PAYLOAD] = {0};
+    uint32_t id;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, app));
+    assert(start_worker(ag, app[1], NULL));
+    assert(!next_command(ag, tx, rx, &cmd, &id, data) && cmd == KL_CMD_OPEN);
+    kl_stream_t *s = stream_find_ref(ag, id);
+    assert(s);
+    for (int i = 0; i < KL_AGENT_QUEUE_MAX; i++)
+        assert(!agent_send_mux(ag, NULL, KL_CMD_DATA, 123, data, 1));
+    feed_command(ag, KL_CMD_OPEN_OK, id, "");
+    assert(write(app[0], "out", 3) == 3);
+    assert(!shutdown(app[0], SHUT_WR));
+    wait_for_tx_pause(s);
+
+    /* With no room for another outgoing frame, this very same worker
+     * must still write peer bytes to its application. */
+    feed_command(ag, KL_CMD_DATA, id, "in");
+    struct pollfd ready = {.fd = app[0], .events = POLLIN};
+    assert(poll(&ready, 1, 2000) > 0);
+    assert(recv(app[0], data, 2, MSG_WAITALL) == 2 && !memcmp(data, "in", 2));
+
+    /* Free exactly one slot. DATA enters the FIFO and EOF must wait its turn,
+     * even if the reverse direction finishes in the meantime. */
+    expect_queued(ag, KL_CMD_DATA, 123);
+    wait_for_tx_pause(s);
+    feed_command(ag, KL_CMD_EOF, id, "");
+    for (int i = 1; i < KL_AGENT_QUEUE_MAX; i++) expect_queued(ag, KL_CMD_DATA, 123);
+    wait_for_workers(ag);
+    assert(!s->reset_on_close && !s->tx_paused);
+    stream_unref(s);
+    assert(read(app[0], data, 1) == 0);
+    close(app[0]);
+    uint32_t got;
+    assert(!flush_agent_queue_test(ag, tx));
+    assert(next_command(ag, tx, rx, &cmd, &got, data) == 3 && got == id && cmd == KL_CMD_DATA);
+    assert(!memcmp(data, "out", 3));
+    assert(!next_command(ag, tx, rx, &cmd, &got, data) && got == id && cmd == KL_CMD_EOF);
+    assert(!ag->q_count && !ag->tx_wait_head && !ag->tx_wait_tail);
+}
+
+static void test_waiting_writers(agent_t *ag) {
+    int a[2], b[2];
+    kl_stream_t *first = make_local_stream(ag, a);
+    kl_stream_t *second = make_local_stream(ag, b);
+    const uint8_t part = 'a';
+    for (int i = 0; i < KL_AGENT_QUEUE_MAX; i++)
+        assert(!agent_send_mux(ag, NULL, KL_CMD_DATA, 123, &part, 1));
+    /* A split read can have two pending frames, but no further read. */
+    for (int i = 0; i < 2; i++)
+        assert(!agent_send_mux(ag, first, KL_CMD_DATA, first->id, &part, 1));
+    assert(!agent_send_mux(ag, second, KL_CMD_DATA, second->id, &part, 1));
+    assert(first->tx_paused && second->tx_paused && ag->q_count == KL_AGENT_QUEUE_MAX);
+    feed_command(ag, KL_CMD_CLOSE, second->id, "");
+    assert(!second->tx_paused && !second->deferred && ag->tx_wait_tail == first);
+    expect_queued(ag, KL_CMD_DATA, 123);
+    assert(first->tx_paused && first->deferred && !first->deferred->next);
+    expect_queued(ag, KL_CMD_DATA, 123);
+    assert(!first->tx_paused && !ag->tx_wait_head && !ag->tx_wait_tail);
+    assert(!agent_send_mux(ag, first, KL_CMD_EOF, first->id, NULL, 0));
+    assert(first->tx_paused);
+    stream_close_all(ag);
+    clear_agent_queue(ag);
+    assert(!ag->tx_wait_head && !ag->tx_wait_tail && !ag->q_count && !first->deferred);
+    stream_release(ag, first);
+    stream_release(ag, second);
+    close(a[0]);
+    close(b[0]);
+}
+
+static void test_relay_flow(agent_t *ag) {
+    uint8_t data[KL_MAX_PAYLOAD] = {0}, frame[KL_MAX_WS_FRAME];
+    int n = kl_frame_seal(&ag->crypto, KL_CMD_PROBE, 1, NULL, 0, frame, sizeof(frame));
+    assert(n > 0 && handle_mux_frame(ag, frame, (size_t)n) < 0); /* not negotiated */
+    ag->relay.enabled = true;
+    /* Withhold ACKs while alternating streams. A single credit pool bounds
+     * the aggregate backlog, regardless of the number of busy streams. */
+    for (unsigned i = 1; i <= KL_PROBE_LIMIT; i++) {
+        for (unsigned j = 0; j < KL_PROBE_INTERVAL_BYTES / sizeof(data); j++) {
+            uint32_t id = 1 + (j % 2);
+            assert(!agent_send_mux(ag, NULL, KL_CMD_DATA, id, data, sizeof(data)));
+            expect_queued(ag, KL_CMD_DATA, id);
+        }
+        expect_queued(ag, KL_CMD_PROBE, i);
+    }
+    assert(ag->relay.outstanding == KL_PROBE_LIMIT);
+    for (int i = 0; i < KL_AGENT_QUEUE_MAX; i++)
+        assert(!agent_send_mux(ag, NULL, KL_CMD_DATA, 1, data, 1));
+    kl_ws_conn_t conn = {0};
+    bool failed;
+    assert(!agent_has_tx_work(ag, &conn, &failed) && !failed);
+    uint8_t op;
+    size_t len;
+    assert(!agent_pop_next_frame(ag, &op, frame, sizeof(frame), &len));
+
+    /* Neither direction may deadlock when both have exhausted credit. */
+    int app[2];
+    kl_stream_t *s = make_local_stream(ag, app);
+    assert(!agent_send_window(ag, s, 1));
+    feed_command(ag, KL_CMD_PROBE, 55, "");
+    assert(!agent_send_mux(ag, s, KL_CMD_OPEN_OK, s->id, NULL, 0));
+    expect_queued(ag, KL_CMD_PROBE_ACK, 55);
+    expect_queued(ag, KL_CMD_OPEN_OK, s->id);
+    expect_queued(ag, KL_CMD_WINDOW, s->id);
+    assert(!agent_has_tx_work(ag, &conn, &failed) && !failed);
+    int64_t now = ag->relay.last_progress_ms;
+    assert(accept_probe_ack(&ag->relay, 2, now) < 0);
+    assert(!accept_probe_ack(&ag->relay, 1, now));
+    assert(accept_probe_ack(&ag->relay, 1, now) < 0);
+    assert(agent_has_tx_work(ag, &conn, &failed) && !failed);
+    expect_queued(ag, KL_CMD_DATA, 1);
+    /* A slow ACK stream lowers the allowed backlog. */
+    assert(!accept_probe_ack(&ag->relay, 2, now + 500));
+    assert(!relay_has_room(&ag->relay));
+    stream_release(ag, s);
+    close(app[0]);
+    clear_agent_queue(ag);
+    assert(!ag->relay.enabled && !ag->relay.outstanding && !ag->relay.acked && !ag->q_head);
+    ag->relay = (relay_flow_t){.enabled = true, .sent = UINT32_MAX, .acked = UINT32_MAX};
+    for (unsigned i = 0; i < KL_PROBE_INTERVAL_FRAMES; i++) {
+        assert(!agent_send_mux(ag, NULL, KL_CMD_DATA, 2, data, 1));
+        expect_queued(ag, KL_CMD_DATA, 2);
+    }
+    expect_queued(ag, KL_CMD_PROBE, 1);
+    feed_command(ag, KL_CMD_PROBE_ACK, 1, "");
+    assert(!ag->relay.outstanding && ag->relay.acked == 1);
+    clear_agent_queue(ag);
+}
+
 static void test_window_limits(agent_t *ag) {
     int app[2];
     kl_stream_t *s = make_local_stream(ag, app);
@@ -638,7 +871,6 @@ static void test_receiver_worker(bool test_isolation) {
     agent_t ag = {.cfg = &cfg, .ws_connected = true, .peer_online = true};
     assert(!kl_workers_init(&ag.workers));
     assert(!pthread_mutex_init(&ag.mu, NULL));
-    assert(!pthread_cond_init(&ag.q_cv, NULL));
     assert(!pthread_cond_init(&ag.peer_cv, NULL));
     assert(pipe(ag.wake_pipe) == 0);
     assert(kl_set_nonblocking(ag.wake_pipe[0], true) == 0);
@@ -697,6 +929,10 @@ static void test_receiver_worker(bool test_isolation) {
         assert(!next_command(&ag, &tx, &rx, &cmd, &id, data) && cmd == KL_CMD_EOF && id == paused->id);
         stream_release(&ag, paused);
         test_window_lifetime(&ag);
+        test_blocked_probe(&ag);
+        test_full_duplex_queue(&ag, &tx, &rx);
+        test_waiting_writers(&ag);
+        test_relay_flow(&ag);
         test_window_limits(&ag);
         test_window_flow_control(&ag, &tx, &rx);
         test_local_deadline(&ag, &cfg, &tx, &rx);
@@ -722,7 +958,6 @@ static void test_receiver_worker(bool test_isolation) {
     close(ag.wake_pipe[0]);
     close(ag.wake_pipe[1]);
     pthread_cond_destroy(&ag.peer_cv);
-    pthread_cond_destroy(&ag.q_cv);
     pthread_mutex_destroy(&ag.workers.mu);
     pthread_mutex_destroy(&ag.mu);
 }
@@ -782,12 +1017,14 @@ static void test_control_messages(void) {
     kl_control_t msg;
     assert(kl_control_parse(response, sizeof(response) - 1, &msg));
     assert(msg.version == -1);
+    assert(msg.relay_probe == -1);
     assert(msg.status && !strcmp(msg.status, "ok") && msg.peer_online == 1 && msg.online == -1);
 
     const char *bad[] = {
         "{\"version\":true}", "{\"version\":-1}", "{\"version\":02}",
         "{\"version\":4294967298}", "{\"version\":2.0}", "{\"version\":2,\"version\":1}",
         "{\"online\":false,\"online\":true}", "{\"online\":\"false\"}",
+        "{\"relay_probe\":1}", "{\"relay_probe\":true,\"relay_probe\":false}",
         "{\"type\":\"peer\"} extra", "{\"online\" false}", "{\"type\":\"peer\",}",
         "{\"status\":true}", "{\"role\":\"recv}", "{\"ts\":01}"
     };
@@ -856,7 +1093,7 @@ static void test_accept_recovery(void) {
 
     /* No new credit will arrive after the local application aborts. The
      * worker must report CLOSE even while it cannot read another byte. */
-    agent_t ag = {.mu = PTHREAD_MUTEX_INITIALIZER, .q_cv = PTHREAD_COND_INITIALIZER,
+    agent_t ag = {.mu = PTHREAD_MUTEX_INITIALIZER,
                   .ws_connected = true, .peer_online = true};
     assert(!pipe(ag.wake_pipe));
     assert(!kl_set_nonblocking(server, true));
@@ -870,7 +1107,6 @@ static void test_accept_recovery(void) {
     clear_agent_queue(&ag);
     close(ag.wake_pipe[0]);
     close(ag.wake_pipe[1]);
-    pthread_cond_destroy(&ag.q_cv);
     pthread_mutex_destroy(&ag.mu);
 }
 
@@ -894,6 +1130,7 @@ int main(int argc, char **argv) {
     assert(next_heartbeat_delay_ms(120000) < KL_HUB_IDLE_TIMEOUT_MS);
     test_authenticated_frames();
     test_control_messages();
+    test_probe_deadlines();
     test_allowlist();
     test_write_deadline();
     test_addresses();

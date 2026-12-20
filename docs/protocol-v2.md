@@ -1,6 +1,6 @@
 # kreamlink protocol v2
 
-A Receiver and a Sender each open a WebSocket connection to the Hub. Text messages register the two roles and report connection state. Once paired, the Hub forwards each binary message to the other agent with its payload unchanged. Each binary message carries one encrypted command for one TCP stream. Several streams can share a pair of WebSocket connections.
+A Receiver and a Sender each open a WebSocket connection to the Hub. Text messages register the two roles and report connection state. Once paired, the Hub forwards each binary message to the other agent with its payload unchanged. Each binary message carries one encrypted stream command or relay progress check. Several streams can share a pair of WebSocket connections.
 
 ## Version boundary
 
@@ -27,6 +27,8 @@ Control messages are flat JSON objects. Values can be unescaped strings, boolean
 During registration each endpoint accepts at most 16 WebSocket frames per message, including intervening control frames, within a single read deadline. The password is a reusable credential shared with the Hub. Base64 is reversible, so cross-machine registration requires verified WSS. The TLS termination point must be trusted. Agents require the authentication acknowledgment and reject legacy success replies. The password check applies to both roles and precedes channel lookup and peer replacement. Either role may arrive first.
 
 A channel has one slot per role. When a paired agent disconnects, the Hub closes the surviving connection too. Registering a replacement for an occupied role retires the old pair. Connections registered afterward form a new pairing. TCP streams end with their pairing, and the Receiver keeps its local listener open across reconnects.
+
+The optional boolean `relay_probe` enables encrypted progress checks between the agents. Each agent offers `"relay_probe":true` at registration. Only when both agents offer it does the Hub include `"relay_probe":true` in the arriving agent's success reply and the waiting agent's online notification. Without confirmation, the agents use the original v2 commands. A new pairing negotiates again. The Hub still forwards each binary message unchanged.
 
 The default heartbeat interval is 15 seconds. The agent schedules each heartbeat with jitter and caps the delay at 80 seconds to stay below the Hub's 90-second idle timeout. Three configured heartbeat intervals without any inbound traffic trigger a reconnect. While the Hub pauses reads to let a relay queue drain, it sends a keepalive pong about once per second. If inbound traffic continues but a pending WebSocket write makes no progress, the agent reconnects after the longer of 90 seconds and three configured heartbeat intervals. The peers do not negotiate these timers.
 
@@ -65,7 +67,7 @@ One WebSocket binary message contains the following fields, in order. Multi-byte
 | 32 | Ciphertext | `real_len - 28` bytes. Decrypts to the command, stream ID, and application data. |
 | `4 + real_len` | Padding | `pad_len` random bytes. The decoder skips their contents. |
 
-The first four bytes, exactly as transmitted, are GCM additional authenticated data. The total message size must equal `4 + real_len + pad_len`. The decrypted record begins with a one-byte command and a four-byte nonzero stream ID, followed by 0 to 16,384 bytes of payload. Only `DATA` may carry arbitrary application data, and `WINDOW` carries a 4-byte unsigned big-endian credit increment. An invalid length, failed authentication, unknown command, zero stream ID, or unexpected payload on a control command ends the agent's WebSocket session.
+The first four bytes, exactly as transmitted, are GCM additional authenticated data. The total message size must equal `4 + real_len + pad_len`. The decrypted record begins with a one-byte command and a four-byte nonzero ID, followed by 0 to 16,384 bytes of payload. The ID identifies a TCP stream for commands 1–7 and a probe for commands 8–9. Only `DATA` may carry arbitrary application data, and `WINDOW` carries a 4-byte unsigned big-endian credit increment. An invalid length, failed authentication, unknown command, zero ID, or unexpected payload on a control command ends the agent's WebSocket session.
 
 For example, `04 00 00 00 07 61 62 63` is the plaintext for `DATA` on stream 7 carrying the three bytes `abc`. With zero padding, its outer header is `00 24 00 00` and the complete binary message is 40 bytes.
 
@@ -80,6 +82,8 @@ For example, `04 00 00 00 07 61 62 63` is the plaintext for `DATA` on stream 7 c
 | 5 | `CLOSE` | Either direction. Abort this stream and stop forwarding its data. |
 | 6 | `EOF` | Either direction. Finish writing all preceding data to the local socket, then half-close its write side. The opposite direction may continue sending. |
 | 7 | `WINDOW` | Either direction. Four-byte big-endian nonzero credit increment replenishing the peer's per-stream send window after local writes complete. |
+| 8 | `PROBE` | Either direction with `relay_probe` negotiated. Requests acknowledgment of progress through the relay. No payload. |
+| 9 | `PROBE_ACK` | Reply with the same probe ID and no payload. Requires `relay_probe`. |
 
 For example, a Receiver may send `DATA` followed by `EOF` when an application finishes a request. The Sender can still return a response as `DATA` followed by its own `EOF`. The stream completes when both directions have ended and queued bytes have drained.
 
@@ -88,6 +92,18 @@ Each established stream begins with an independent 2 MiB flow-control window in 
 Sending more bytes than the available credit, granting zero credit, or increasing the window above 2 MiB aborts only the affected stream. The same applies to data or EOF before open succeeds, data or another EOF following EOF in the same direction, and expiry of the optional local write-stall timer (`local_stall_sec`, disabled by default). A malformed `WINDOW` payload length is a framing error and ends the session.
 
 On abnormal termination before orderly EOF, the agent requests a TCP reset with zero `SO_LINGER` so a local reader can distinguish an interrupted transfer from a complete one. This also applies to peer disconnect, Hub outage and agent shutdown. A reset cannot retract a FIN that has already been delivered.
+
+## Relay progress and recovery
+
+Each direction numbers its probes from 1, wrapping from 4,294,967,295 to 1. The receiving dispatcher queues an encrypted `PROBE_ACK` as soon as it processes the probe. An ACK confirms that earlier messages reached the peer dispatcher. Only `WINDOW` replenishes a stream's credit after a local write. Unnegotiated probe commands and unexpected or out-of-order acknowledgments end the session.
+
+The reference agents send a probe when a batch of encrypted `DATA` and `EOF` records across all streams reaches 64 KiB or 32 frames, whichever comes first. The last record can extend a batch beyond 64 KiB. Each direction starts with two batches in flight and uses the spacing of acknowledgments to adjust the limit up to 32 batches. At the limit, the agent pauses its data queue. Control messages, acknowledgments, and stream credit updates can still leave. An agent also sends a probe at heartbeat time if none is outstanding.
+
+The acknowledgment timer starts when the agent finishes writing the first outstanding probe to the WebSocket. Each valid acknowledgment restarts the timer if probes remain. For an idle probe, three heartbeat intervals without authenticated peer traffic trigger reconnection. Hub pongs never restart the acknowledgment timer.
+
+To allow for data already traveling over a slow link, the deadline increases linearly from three heartbeat intervals at zero bytes to the WebSocket write timeout at 64 KiB. The agent uses the largest encrypted batch since the last time all probes were acknowledged. Larger batches and ongoing authenticated peer traffic get the same write timeout as a 64 KiB batch.
+
+When the local outbound queue fills, each stream worker retains at most its current read and pauses further reads. It continues delivering inbound bytes and handling half-closes and resets. The dispatcher admits waiting frames in order as space becomes available. The agents discard all pending probes, queued data and stream state when the pairing ends.
 
 ## Obfuscation and observable metadata
 

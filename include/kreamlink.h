@@ -33,7 +33,10 @@ enum {
     KL_CMD_DATA      = 4,
     KL_CMD_CLOSE     = 5,
     KL_CMD_EOF       = 6,
-    KL_CMD_WINDOW    = 7   /* 4-byte big-endian uint32_t flow-control credit */
+    KL_CMD_WINDOW    = 7,  /* 4-byte big-endian uint32_t flow-control credit */
+    /* Negotiated per pair. The ID is a nonzero probe sequence, not a stream. */
+    KL_CMD_PROBE     = 8,
+    KL_CMD_PROBE_ACK = 9
 };
 
 /* Operating modes */
@@ -174,7 +177,7 @@ void kl_log(kl_log_level_t lvl, const char *fmt, ...);
  * which must have room for a terminator at buf[len]. */
 typedef struct {
     const char *action, *role, *channel, *type, *status, *hub_auth;
-    int version, online, peer_online, authenticated;
+    int version, online, peer_online, authenticated, relay_probe;
 } kl_control_t;
 bool kl_control_parse(char *buf, size_t len, kl_control_t *msg);
 

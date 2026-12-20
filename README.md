@@ -12,6 +12,8 @@ The same binary runs all three roles.
 
 Multiple TCP connections share the tunnel. Each supports TCP half-close, so a client can finish sending a request and still read the reply. If a local application stops reading, the tunnel pauses that stream while others continue. By default it waits for the application to resume. Set `--local-stall` on the affected agent to reset the stream after a specified number of seconds without local write progress. If the Hub connection goes down, the agents reconnect automatically. Applications can open new connections once the agents pair again. Existing connections end with the old session.
 
+Update all three roles to limit how much traffic concurrent downloads can queue ahead of new connections. Look for `relay_probe=on` in each agent's log after pairing. The agents also reconnect if the peer stops responding even while the Hub still answers heartbeats. Applications must retry or resume interrupted transfers.
+
 ## Build
 
 Install a C11 compiler, Make, and the OpenSSL development libraries (`libssl-dev` or `openssl-devel` on Linux, `openssl@3` with Homebrew on macOS). Build from the repository root with Make.
