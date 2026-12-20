@@ -10,9 +10,17 @@ The same binary runs all three roles.
 | Hub (`hub`) | Pairs the two agents by channel and relays their encrypted traffic. Both agents connect out to the Hub. |
 | Sender (`send`) | Connects to the target service when a local application opens a connection through the Receiver. |
 
-Multiple TCP connections share the tunnel. Each supports TCP half-close, so a client can finish sending a request and still read the reply. If a local application stops reading, the tunnel pauses that stream while others continue. By default it waits for the application to resume. Set `--local-stall` on the affected agent to reset the stream after a specified number of seconds without local write progress. If the Hub connection goes down, the agents reconnect automatically. Applications can open new connections once the agents pair again. Existing connections end with the old session.
+Multiple TCP connections share the tunnel. Each supports TCP half-close, so a client can finish sending a request and still read the reply. Update all three roles together. After pairing, check both agents' logs for `relay_probe=on`, `stream_offsets=on` and `slot_pressure=on`. These features limit the backlog, detect unresponsive peers, check byte positions through the final byte and coordinate recovery when all slots are occupied. Older v2 installations can still pair with fewer checks.
 
-Update all three roles to limit how much traffic concurrent downloads can queue ahead of new connections. Look for `relay_probe=on` in each agent's log after pairing. The agents also reconnect if the peer stops responding even while the Hub still answers heartbeats. Applications must retry or resume interrupted transfers.
+## Stalls and interrupted transfers
+
+Each agent can handle 128 streams. A slow application normally pauses only its own stream. Filling all slots alone does not interrupt a download. When the Receiver rejects a new connection at capacity, the agents can select one stream that has already exceeded the stall threshold. The application needs to retry the rejected connection. A refusal expires after ten seconds and cannot trigger recovery later on.
+
+By default, the selected stream must have data waiting for a local socket and at least 120 seconds without any local read, write or change in the kernel send queue. The agent checks again after a short grace period. It cancels recovery if the stream makes progress or another slot frees up. Idle streams with nothing to write stay open, even when all 128 slots are occupied.
+
+A deliberate pause can look like a stalled reader. To allow indefinite pauses even during repeated connection attempts, set `--full-stall 0` and leave `--local-stall 0` on both agents. A positive `--local-stall` overrides this policy and sets a local write timeout at any load, even if the other direction is active.
+
+If the Hub or peer goes away, the agents reconnect automatically. New connections can use the original Receiver port once the pair is ready. The agents request a TCP reset on interrupted transfers and never replay their data. An application may already have read part of the response. The tunnel cannot tell whether the source supplied a complete file. For downloads, save to a temporary file, check the transfer result and expected size or trusted checksum, then rename it into place. Retry or resume interrupted transfers only when the application supports it.
 
 ## Build
 

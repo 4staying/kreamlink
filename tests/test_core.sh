@@ -74,9 +74,13 @@ done
 for bad in 0 -1 9999999999999999999 12s; do
     if "$bin" --heartbeat "$bad" -h 2>/dev/null; then exit 1; fi
 done
-"$bin" --padding 1024 --local-stall 2147483 -h 2>/dev/null
+"$bin" --padding 1024 --local-stall 2147483 --full-stall 2147483 -h 2>/dev/null
+"$bin" --full-stall 0 -h 2>/dev/null
 for bad in -1 2147484 1s; do
     if "$bin" --local-stall "$bad" -h 2>/dev/null; then exit 1; fi
+    if "$bin" --full-stall "$bad" -h 2>/dev/null; then exit 1; fi
+    printf 'full_stall_sec: %s\n' "$bad" > "$tmp/config"
+    if "$bin" -c "$tmp/config" -h 2>/dev/null; then exit 1; fi
 done
 if "$bin" --padding 1025 -h 2>/dev/null; then exit 1; fi
 printf 'allowed_tokens:\n  - "test#channel"\n' > "$tmp/config"

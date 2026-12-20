@@ -43,6 +43,8 @@ typedef struct hub_client {
     char channel_hash[KL_CHAN_HASH_HEX_LEN + 1];
     bool is_sender;
     bool supports_relay_probe;
+    bool supports_stream_offsets;
+    bool supports_slot_pressure;
     const kl_config_t *cfg;
     SSL_CTX *tls_ctx;
     int client_fd;
@@ -219,7 +221,8 @@ static void relay_frame(hub_client_t *self, const uint8_t *buf, size_t len) {
     pthread_mutex_unlock(&g_hub_mu);
 }
 
-static bool register_client(hub_client_t *c, bool *peer_online_out, bool *relay_probe_out) {
+/* Both notifications must describe exactly the same pair capabilities. */
+static bool register_client(hub_client_t *c, bool *peer_online_out, char features[96]) {
     pthread_mutex_lock(&g_hub_mu);
     hub_channel_t *ch = find_or_create_channel_locked(c->channel_hash);
     if (!ch) {
@@ -237,10 +240,16 @@ static bool register_client(hub_client_t *c, bool *peer_online_out, bool *relay_
     }
     *slot = c;
     *peer_online_out = *other != NULL;
-    *relay_probe_out = *other && c->supports_relay_probe && (*other)->supports_relay_probe;
-    if (*other) client_enqueue_text(*other, *relay_probe_out
-            ? "{\"type\":\"peer\",\"online\":true,\"relay_probe\":true}"
-            : "{\"type\":\"peer\",\"online\":true}");
+    bool probes = *other && c->supports_relay_probe && (*other)->supports_relay_probe;
+    bool offsets = *other && c->supports_stream_offsets && (*other)->supports_stream_offsets;
+    bool pressure = *other && c->supports_slot_pressure && (*other)->supports_slot_pressure;
+    snprintf(features, 96, "%s%s%s", probes ? ",\"relay_probe\":true" : "",
+             offsets ? ",\"stream_offsets\":true" : "", pressure ? ",\"slot_pressure\":true" : "");
+    if (*other) {
+        char notice[128];
+        snprintf(notice, sizeof(notice), "{\"type\":\"peer\",\"online\":true%s}", features);
+        client_enqueue_text(*other, notice);
+    }
     pthread_mutex_unlock(&g_hub_mu);
     return true;
 }
@@ -380,20 +389,22 @@ static void serve_client(hub_client_t *c) {
 
     c->is_sender = (strcmp(msg.role, "send") == 0);
     c->supports_relay_probe = msg.relay_probe == 1;
+    c->supports_stream_offsets = msg.stream_offsets == 1;
+    c->supports_slot_pressure = msg.slot_pressure == 1;
     memcpy(c->channel_hash, chan, KL_CHAN_HASH_HEX_LEN);
     c->channel_hash[KL_CHAN_HASH_HEX_LEN] = '\0';
 
-    bool peer_online = false, relay_probe = false;
+    bool peer_online = false;
+    char features[96];
     char sess[33];
-    if (kl_random_hex(sess, 16) != 0 || !register_client(c, &peer_online, &relay_probe)) {
+    if (kl_random_hex(sess, 16) != 0 || !register_client(c, &peer_online, features)) {
         kl_ws_close(&c->conn);
         return;
     }
     char reply[256];
     snprintf(reply, sizeof(reply),
              "{\"status\":\"ok\",\"version\":%d,\"authenticated\":true,\"session\":\"%s\",\"peer_online\":%s%s}",
-             KL_PROTOCOL_VERSION, sess, peer_online ? "true" : "false",
-             relay_probe ? ",\"relay_probe\":true" : "");
+             KL_PROTOCOL_VERSION, sess, peer_online ? "true" : "false", features);
     if (kl_ws_send_text(&c->conn, reply) != 0) {
         unregister_client(c);
         kl_ws_close(&c->conn);

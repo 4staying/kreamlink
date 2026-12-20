@@ -13,6 +13,7 @@
 #define KL_PROTOCOL_VERSION 2
 #define KL_REGISTER_ACTION "register"
 #define KL_DEFAULT_WS_PATH "/api/v2/stream"
+#define KL_DEFAULT_FULL_STALL_SEC 120
 
 /* Protocol & framing constants */
 #define KL_KEY_LEN           32   /* AES-256-GCM key */
@@ -36,7 +37,11 @@ enum {
     KL_CMD_WINDOW    = 7,  /* 4-byte big-endian uint32_t flow-control credit */
     /* Negotiated per pair. The ID is a nonzero probe sequence, not a stream. */
     KL_CMD_PROBE     = 8,
-    KL_CMD_PROBE_ACK = 9
+    KL_CMD_PROBE_ACK = 9,
+    /* Negotiated stream records carry a big-endian byte offset. */
+    KL_CMD_DATA_AT   = 10,
+    KL_CMD_EOF_AT    = 11,
+    KL_CMD_SLOT_NEEDED = 12 /* Negotiated Receiver-to-Sender pressure notice */
 };
 
 /* Operating modes */
@@ -92,6 +97,7 @@ typedef struct {
     int  wait_peer_ms;          /* Sender wait timeout when peer offline, default: 5000 */
     int  padding_max;           /* Max random padding bytes (0..1024), default: 384 */
     int  local_stall_sec;       /* Optional local write-stall reset timeout in seconds (0 = disabled) */
+    int  full_stall_sec;        /* Reclaim blocked streams only at capacity (0 = disabled) */
 } kl_config_t;
 
 /* Parsed URL */
@@ -139,6 +145,7 @@ typedef struct {
     size_t   msg_len;
     uint8_t  msg_op;
     bool     msg_started;
+    bool     progressed; /* Consumed bytes during this receive, even inside a TLS record. */
     bool     want_read;
     bool     want_write;
     bool     has_pong;
@@ -177,7 +184,7 @@ void kl_log(kl_log_level_t lvl, const char *fmt, ...);
  * which must have room for a terminator at buf[len]. */
 typedef struct {
     const char *action, *role, *channel, *type, *status, *hub_auth;
-    int version, online, peer_online, authenticated, relay_probe;
+    int version, online, peer_online, authenticated, relay_probe, stream_offsets, slot_pressure;
 } kl_control_t;
 bool kl_control_parse(char *buf, size_t len, kl_control_t *msg);
 

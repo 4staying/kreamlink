@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -20,6 +21,9 @@
 #define KL_WINDOW_THRESH_MIN    (192u * 1024u)
 #define KL_WINDOW_THRESH_MAX    (512u * 1024u)
 #define KL_DATA_CHUNK_MIN       4096u
+#define KL_OFFSET_BYTES         8u
+#define KL_PRESSURE_TTL_MS      10000
+#define KL_RECLAIM_GRACE_MS     2000
 _Static_assert((KL_LOCAL_BUFFER_SIZE & (KL_LOCAL_BUFFER_SIZE - 1)) == 0,
                "stream ring capacity must be a power of two");
 
@@ -59,6 +63,11 @@ typedef struct kl_stream {
     atomic_bool remote_eof;
     atomic_bool closed;
     bool reset_on_close;
+    bool reclaiming; /* Protected by ag->mu until the worker retires. */
+    int64_t blocked_since_ms; /* Published under ag->mu only after the stall threshold. */
+    bool offsets; /* Fixed for the lifetime of this stream. */
+    uint64_t sent_bytes;     /* Worker only */
+    uint64_t received_bytes; /* Dispatcher only */
     /* Per-stream flow control: remaining bytes we are permitted to send. */
     atomic_uint send_window;
     /* Only the WS thread spends and replenishes advertised receive credit. */
@@ -106,6 +115,8 @@ typedef struct {
 
     bool ws_connected;
     bool peer_online;
+    bool stream_offsets;
+    bool slot_pressure;
     bool session_failed;
     relay_flow_t relay;
     kl_workers_t workers;
@@ -130,14 +141,24 @@ typedef struct {
     kl_stream_t *tx_wait_tail;
 
     kl_stream_t *streams;
+    /* A rejected open can nominate at most one worker. Borrowed under mu. */
+    int64_t pressure_since_ms;
+    kl_stream_t *candidate;
     bool listener_failed;
     int listen_fd; /* Permanent port-holding socket in RECV mode */
 } agent_t;
 
+/* Arm the socket before any application bytes can be forwarded. A process
+ * killed mid-stream cannot run the normal error cleanup. Only disarm after
+ * accepting the peer's EOF and writing every preceding byte. */
+static int reset_on_drop(int fd, bool enabled) {
+    struct linger policy = {.l_onoff = enabled, .l_linger = 0};
+    return setsockopt(fd, SOL_SOCKET, SO_LINGER, &policy, sizeof(policy));
+}
+
 static void reset_and_close_fd(int fd) {
     if (fd < 0) return;
-    struct linger reset = {.l_onoff = 1, .l_linger = 0};
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+    reset_on_drop(fd, true);
     close(fd);
 }
 
@@ -216,7 +237,8 @@ static int agent_send_mux(agent_t *ag, kl_stream_t *stream, uint8_t cmd, uint32_
         }
     }
 
-    bool is_ctrl = (cmd != KL_CMD_DATA && cmd != KL_CMD_EOF);
+    bool is_ctrl = cmd != KL_CMD_DATA && cmd != KL_CMD_EOF &&
+                   cmd != KL_CMD_DATA_AT && cmd != KL_CMD_EOF_AT;
 
     pthread_mutex_lock(&ag->mu);
     /* Always commit local reset on CLOSE even if the session is already tearing down. */
@@ -237,7 +259,8 @@ static int agent_send_mux(agent_t *ag, kl_stream_t *stream, uint8_t cmd, uint32_
     }
 
     if (!f || (is_ctrl && ag->ctrl_count >= KL_AGENT_CTRL_MAX)) {
-        ag->session_failed = true;
+        /* A capacity hint is optional. Losing it must never cost the pair. */
+        if (cmd != KL_CMD_SLOT_NEEDED) ag->session_failed = true;
         pthread_mutex_unlock(&ag->mu);
         free(f);
         wake_fd(ag->wake_pipe[1]);
@@ -396,10 +419,7 @@ static int agent_send_window(agent_t *ag, kl_stream_t *s, uint32_t delta) {
 static void stream_unref(kl_stream_t *s) {
     if (atomic_fetch_sub_explicit(&s->refcount, 1, memory_order_acq_rel) != 1) return;
     if (s->local_fd >= 0) {
-        if (s->reset_on_close) {
-            struct linger reset = {.l_onoff = 1, .l_linger = 0};
-            setsockopt(s->local_fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
-        }
+        if (s->reset_on_close) reset_on_drop(s->local_fd, true);
         close(s->local_fd);
     }
     close(s->wake_pipe[0]);
@@ -446,6 +466,7 @@ static kl_stream_t *stream_create(agent_t *ag, uint32_t id, int local_fd) {
         } while (in_use);
     }
     s->id = id;
+    s->offsets = ag->stream_offsets;
     s->next = ag->streams;
     ag->streams = s;
     pthread_mutex_unlock(&ag->mu);
@@ -493,6 +514,8 @@ static void stream_release(agent_t *ag, kl_stream_t *target) {
     kl_stream_t **pp = &ag->streams;
     while (*pp) {
         if (*pp == target) {
+            ag->pressure_since_ms = 0;
+            ag->candidate = NULL;
             unlink_window_locked(ag, target);
             unlink_writer_locked(ag, target);
             if (ag->tx_window == target) ag->tx_window = NULL;
@@ -537,6 +560,124 @@ static bool queue_local_data(kl_stream_t *s, const uint8_t *data, unsigned len) 
     return true;
 }
 
+/* Called only after a refused Receiver connection, or its negotiated notice
+ * on the Sender. Never evict just because the last free slot was used.
+ * Prefer the longest locally blocked writer. If there is none, delegate
+ * this decision once, so the same refusal cannot retire both directions. */
+static void note_pressure(agent_t *ag, uint32_t sender_hint, int64_t now) {
+    pthread_mutex_lock(&ag->mu);
+    if (!ag->ws_connected || !ag->peer_online || ag->session_failed || kl_stop_requested ||
+        (ag->pressure_since_ms && now - ag->pressure_since_ms < KL_PRESSURE_TTL_MS)) {
+        pthread_mutex_unlock(&ag->mu);
+        return;
+    }
+    unsigned live = 0;
+    kl_stream_t *anchor = NULL, *oldest = NULL;
+    for (kl_stream_t *it = ag->streams; it; it = it->next) {
+        if (!it->open_ok || it->closed || it->reclaiming) continue;
+        live++;
+        if (!anchor || it->id > anchor->id) anchor = it;
+        if (it->blocked_since_ms &&
+            (!oldest || it->blocked_since_ms < oldest->blocked_since_ms)) oldest = it;
+    }
+    if (live != KL_MAX_WORKERS || !anchor || (sender_hint && sender_hint != anchor->id)) {
+        pthread_mutex_unlock(&ag->mu);
+        return;
+    }
+    ag->pressure_since_ms = now;
+    ag->candidate = oldest;
+    bool delegate = !sender_hint && !oldest && ag->slot_pressure;
+    uint32_t candidate_id = oldest ? oldest->id : 0;
+    if (delegate) atomic_fetch_add_explicit(&anchor->refcount, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&ag->mu);
+    if (candidate_id) KL_DEBUG("Full pool: checking stalled stream #%u", candidate_id);
+    else KL_DEBUG("Full pool: %s", delegate ? "notifying Sender" : "no local candidate");
+    if (delegate) {
+        agent_send_mux(ag, anchor, KL_CMD_SLOT_NEEDED, anchor->id, NULL, 0);
+        stream_unref(anchor);
+    }
+}
+
+/* Only the socket owner can confirm, after a fresh failed write. Any
+ * retirement, progress, or loss of evidence cancels the nomination. */
+static bool reserve_reclaim(agent_t *ag, kl_stream_t *s, int64_t now) {
+    pthread_mutex_lock(&ag->mu);
+    int64_t age = now - ag->pressure_since_ms;
+    bool ok = ag->candidate == s && age >= KL_RECLAIM_GRACE_MS && age < KL_PRESSURE_TTL_MS &&
+              ag->ws_connected && ag->peer_online && !ag->session_failed && !kl_stop_requested;
+    if (ok) {
+        unsigned live = 0;
+        for (kl_stream_t *it = ag->streams; it; it = it->next)
+            if (it->open_ok && !it->closed && !it->reclaiming) live++;
+        ok = live == KL_MAX_WORKERS && !s->closed && !s->reclaiming;
+    }
+    if (ok) {
+        s->reclaiming = true;
+        ag->candidate = NULL;
+    }
+    pthread_mutex_unlock(&ag->mu);
+    return ok;
+}
+
+/* A slowly draining kernel queue may not yet have woken POLLOUT. Never
+ * treat an unavailable measurement as evidence that a socket is stuck. */
+static int socket_bytes_queued(int fd) {
+    int bytes;
+#if defined(__APPLE__) && defined(SO_NWRITE)
+    socklen_t len = sizeof(bytes);
+    if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &bytes, &len) == 0) return bytes;
+#elif defined(TIOCOUTQ)
+    if (ioctl(fd, TIOCOUTQ, &bytes) == 0) return bytes;
+#else
+    (void)fd;
+#endif
+    return -1;
+}
+
+typedef struct {
+    int64_t next_check_ms;
+    int64_t blocked_since_ms;
+    int queued;
+    bool published;
+} stall_watch_t;
+
+/* Sample only after a second without progress, never on the fast path. */
+static bool write_still_blocked(stall_watch_t *watch, int queued, int64_t now, int64_t limit_ms) {
+    bool gap = watch->next_check_ms && now > watch->next_check_ms + 2000;
+    watch->next_check_ms = now + 1000;
+    if (gap || queued < 0 || !watch->blocked_since_ms || queued != watch->queued) {
+        watch->blocked_since_ms = queued < 0 ? 0 : now;
+        watch->queued = queued;
+        return false;
+    }
+    return now - watch->blocked_since_ms >= limit_ms;
+}
+
+/* Only invoked when the sampled stall changes, never per data frame. */
+static void publish_stall(agent_t *ag, kl_stream_t *s, int64_t since) {
+    pthread_mutex_lock(&ag->mu);
+    s->blocked_since_ms = since;
+    if (ag->candidate == s) ag->candidate = NULL;
+    pthread_mutex_unlock(&ag->mu);
+}
+
+/* Send the offset inside the authenticated payload. A separate command
+ * prevents a mismatched peer from delivering metadata as application data. */
+static int send_record(agent_t *ag, kl_stream_t *s, const uint8_t *data, size_t len) {
+    if (!s->offsets)
+        return agent_send_mux(ag, s, len ? KL_CMD_DATA : KL_CMD_EOF, s->id, data, len);
+    uint8_t record[KL_MAX_PAYLOAD];
+    if (len > sizeof(record) - KL_OFFSET_BYTES || len > UINT64_MAX - s->sent_bytes)
+        return -1;
+    for (unsigned i = 0; i < KL_OFFSET_BYTES; i++)
+        record[i] = (uint8_t)(s->sent_bytes >> (56 - 8 * i));
+    if (len) memcpy(record + KL_OFFSET_BYTES, data, len);
+    int rc = agent_send_mux(ag, s, len ? KL_CMD_DATA_AT : KL_CMD_EOF_AT,
+                            s->id, record, KL_OFFSET_BYTES + len);
+    if (!rc) s->sent_bytes += len;
+    return rc;
+}
+
 static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
     bool read_eof = false, write_eof = false, clean_finish = false;
     bool saw_hangup = false;
@@ -549,6 +690,9 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
     int64_t deadline = 0;
     int stall_ms = (ag->cfg && ag->cfg->local_stall_sec > 0)
                  ? ag->cfg->local_stall_sec * 1000 : 0;
+    /* An explicit all-load deadline keeps its original semantics. */
+    int full_ms = ag->cfg && !stall_ms ? ag->cfg->full_stall_sec * 1000 : 0;
+    stall_watch_t watch = {0};
     uint8_t buf[KL_MAX_PAYLOAD];
 
     while (!kl_stop_requested && !atomic_load_explicit(&s->closed, memory_order_acquire)) {
@@ -558,6 +702,7 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
         unsigned pending = head - tail;
         bool tx_paused = atomic_load_explicit(&s->tx_paused, memory_order_acquire);
         if (eof && !pending) {
+            if (!write_eof && reset_on_drop(fd, false) != 0) break;
             /* A deferred local EOF must enter the session FIFO before the
              * worker can retire its stream table entry. */
             if (read_eof && !tx_paused) {
@@ -574,13 +719,14 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
         if (pending && stall_ms > 0) {
             int64_t now = kl_now_ms();
             if (!deadline) deadline = now + stall_ms;
-            if (deadline <= now) {
-                KL_WARN("Stream #%u: local write stalled", s->id);
-                break;
-            }
-            timeout = (int)(deadline - now);
+            timeout = deadline <= now ? 0 : (int)(deadline - now);
         } else {
             deadline = 0;
+        }
+        if (pending && full_ms > 0) {
+            int64_t now = kl_now_ms();
+            if (!watch.next_check_ms) watch.next_check_ms = now + 1000;
+            timeout = now >= watch.next_check_ms ? 0 : (int)(watch.next_check_ms - now);
         }
 
         unsigned send_win = atomic_load_explicit(&s->send_window, memory_order_acquire);
@@ -596,7 +742,8 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
             {.fd = events || !saw_hangup ? fd : -1, .events = events},
             {.fd = s->wake_pipe[0], .events = POLLIN}
         };
-        if (poll(fds, 2, timeout) < 0) {
+        int ready = poll(fds, 2, timeout);
+        if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -612,12 +759,16 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
             socklen_t len = sizeof(error);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error) break;
         }
-        if (pending && (fds[0].revents & (POLLOUT | POLLHUP))) {
+        bool check = pending && (full_ms > 0 || stall_ms > 0) && (!ready || timeout == 0);
+        bool blocked = false;
+        if (pending && (check || (fds[0].revents & (POLLOUT | POLLHUP)))) {
             unsigned offset = tail % KL_LOCAL_BUFFER_SIZE;
             unsigned chunk = KL_LOCAL_BUFFER_SIZE - offset;
             if (chunk > pending) chunk = pending;
             ssize_t n = write(fd, s->local_buf + offset, chunk);
             if (n > 0) {
+                if (watch.published) publish_stall(ag, s, 0);
+                watch = (stall_watch_t){0};
                 tail += (unsigned)n;
                 atomic_store_explicit(&s->consumed, tail, memory_order_release);
                 consumed_unacked += (unsigned)n;
@@ -628,21 +779,33 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
                     consumed_unacked = 0;
                     window_thresh = next_window_threshold(&rng);
                 }
-            } else if (n == 0 || (errno != EINTR && errno != EWOULDBLOCK && errno != EAGAIN)) {
+            } else if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+                if (check && stall_ms > 0) {
+                    KL_WARN("Stream #%u: local write stalled", s->id);
+                    break;
+                }
+                blocked = check;
+            } else if (n == 0 || errno != EINTR) {
                 break;
             }
         }
         if (want_read && (fds[0].revents & (POLLIN | POLLHUP))) {
             size_t max_read = next_data_chunk_cap(&rng, ag->crypto.padding_max);
+            if (s->offsets && max_read > KL_MAX_PAYLOAD - KL_OFFSET_BYTES)
+                max_read = KL_MAX_PAYLOAD - KL_OFFSET_BYTES;
             if (send_win < max_read) max_read = send_win;
             ssize_t n = recv(fd, buf, max_read, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 break;
             }
+            /* Keep a working reverse direction, including a new half-close. */
+            if (watch.published) publish_stall(ag, s, 0);
+            watch = (stall_watch_t){0};
+            blocked = false;
             if (n == 0) {
                 read_eof = true;
-                if (agent_send_mux(ag, s, KL_CMD_EOF, s->id, NULL, 0) != 0) break;
+                if (send_record(ag, s, NULL, 0) != 0) break;
             } else {
                 size_t total = (size_t)n;
                 atomic_fetch_sub_explicit(&s->send_window, (unsigned)total, memory_order_acq_rel);
@@ -653,11 +816,28 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
                     (fast_prng_next(&rng) & 1ULL) == 0) {
                     const size_t min_part = 64;
                     size_t cut = min_part + (size_t)(fast_prng_next(&rng) % (total - 2 * min_part + 1));
-                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf, cut) != 0) break;
-                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf + cut, total - cut) != 0) break;
+                    if (send_record(ag, s, buf, cut) != 0) break;
+                    if (send_record(ag, s, buf + cut, total - cut) != 0) break;
                 } else {
-                    if (agent_send_mux(ag, s, KL_CMD_DATA, s->id, buf, total) != 0) break;
+                    if (send_record(ag, s, buf, total) != 0) break;
                 }
+            }
+        }
+        if (blocked) {
+            int queued = socket_bytes_queued(fd);
+            int64_t now = kl_now_ms();
+            bool due = write_still_blocked(&watch, queued, now, full_ms);
+            /* A momentary download pause must not hide an already stalled
+             * upload or turn an earlier refusal into a future eviction. */
+            if (due != watch.published) {
+                publish_stall(ag, s, due ? watch.blocked_since_ms : 0);
+                watch.published = due;
+                if (due) KL_DEBUG("Stream #%u: stall threshold reached (%d bytes queued)", s->id, queued);
+            }
+            if (due && reserve_reclaim(ag, s, now)) {
+                KL_WARN("Stream #%u: reclaiming stalled local writer after %ds at capacity (%d slots)",
+                        s->id, full_ms / 1000, KL_MAX_WORKERS);
+                break;
             }
         }
     }
@@ -675,9 +855,7 @@ static void pump_stream(agent_t *ag, kl_stream_t *s, int fd) {
          * the dispatcher or the final reference holder on another thread. */
         int64_t until = kl_now_ms() + 100;
         while (!write_eof && kl_now_ms() < until) {
-            int queued;
-            socklen_t len = sizeof(queued);
-            if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &queued, &len) || queued <= 0) break;
+            if (socket_bytes_queued(fd) <= 0) break;
             struct timespec delay = {.tv_nsec = 2000000};
             nanosleep(&delay, NULL);
         }
@@ -693,7 +871,7 @@ typedef struct {
 } worker_arg_t;
 
 static void recv_stream(agent_t *ag, int lfd) {
-    if (kl_set_nonblocking(lfd, true) != 0) {
+    if (reset_on_drop(lfd, true) != 0 || kl_set_nonblocking(lfd, true) != 0) {
         reset_and_close_fd(lfd);
         return;
     }
@@ -808,7 +986,10 @@ static void *recv_listen_thread(void *arg) {
             }
             break;
         }
-        if (!start_worker(ag, lfd, NULL)) reset_and_close_fd(lfd);
+        if (!start_worker(ag, lfd, NULL)) {
+            reset_and_close_fd(lfd);
+            note_pressure(ag, 0, kl_now_ms());
+        }
     }
     return NULL;
 }
@@ -823,7 +1004,7 @@ static void send_stream(agent_t *ag, kl_stream_t *s) {
         tfd = kl_tcp_connect(host, port, 5000);
     }
 
-    if (tfd >= 0 && kl_set_nonblocking(tfd, true) != 0) {
+    if (tfd >= 0 && (reset_on_drop(tfd, true) != 0 || kl_set_nonblocking(tfd, true) != 0)) {
         reset_and_close_fd(tfd);
         tfd = -1;
     }
@@ -876,7 +1057,7 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
     if (!sid) return -1;
     if (cmd == KL_CMD_WINDOW) {
         if (dlen != 4) return -1;
-    } else if (cmd != KL_CMD_DATA && dlen != 0) {
+    } else if (cmd != KL_CMD_DATA && cmd != KL_CMD_DATA_AT && cmd != KL_CMD_EOF_AT && dlen != 0) {
         return -1;
     }
 
@@ -916,21 +1097,42 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
             break;
         }
         case KL_CMD_DATA:
-        case KL_CMD_EOF: {
+        case KL_CMD_EOF:
+        case KL_CMD_DATA_AT:
+        case KL_CMD_EOF_AT: {
             kl_stream_t *s = stream_find_ref(ag, sid);
             if (!s) return 0;
             pthread_mutex_lock(&ag->mu);
             bool deliver = s->open_ok && !s->closed && !s->remote_eof;
             pthread_mutex_unlock(&ag->mu);
-            if (!deliver) {
+            bool positioned = cmd == KL_CMD_DATA_AT || cmd == KL_CMD_EOF_AT;
+            bool eof = cmd == KL_CMD_EOF || cmd == KL_CMD_EOF_AT;
+            const uint8_t *payload = plain;
+            size_t length = (size_t)dlen;
+            bool valid = positioned == s->offsets;
+            if (positioned && valid) {
+                valid = eof ? length == KL_OFFSET_BYTES : length > KL_OFFSET_BYTES;
+                if (valid) {
+                    uint64_t offset = 0;
+                    for (unsigned i = 0; i < KL_OFFSET_BYTES; i++)
+                        offset = (offset << 8) | plain[i];
+                    payload += KL_OFFSET_BYTES;
+                    length -= KL_OFFSET_BYTES;
+                    valid = offset == s->received_bytes && length <= UINT64_MAX - offset;
+                }
+            }
+            if (!deliver || !valid) {
                 /* Never silently discard bytes or accept a premature clean EOF. */
+                if (!valid) KL_WARN("Stream #%u: invalid record or byte offset, resetting", sid);
                 agent_send_mux(ag, s, KL_CMD_CLOSE, sid, NULL, 0);
-            } else if (cmd == KL_CMD_EOF) {
+            } else if (eof) {
                 atomic_store_explicit(&s->remote_eof, true, memory_order_release);
                 wake_fd(s->wake_pipe[1]);
-            } else if (dlen > 0 && !queue_local_data(s, plain, (unsigned)dlen)) {
+            } else if (length && !queue_local_data(s, payload, (unsigned)length)) {
                 KL_WARN("Stream #%u: local write buffer unavailable or full, or credit exceeded", sid);
                 agent_send_mux(ag, s, KL_CMD_CLOSE, sid, NULL, 0);
+            } else if (positioned) {
+                s->received_bytes += length;
             }
             stream_unref(s);
             break;
@@ -944,6 +1146,10 @@ static int handle_mux_frame(agent_t *ag, const uint8_t *raw, size_t raw_len) {
             stream_unref(s);
             break;
         }
+        case KL_CMD_SLOT_NEEDED:
+            if (!ag->slot_pressure || ag->cfg->mode != KL_MODE_SEND) return -1;
+            note_pressure(ag, sid, kl_now_ms());
+            break;
         case KL_CMD_PROBE:
             if (!ag->relay.enabled) return -1;
             return agent_send_mux(ag, NULL, KL_CMD_PROBE_ACK, sid, NULL, 0);
@@ -1128,6 +1334,10 @@ static void clear_agent_queue(agent_t *ag) {
     ag->tx_window = NULL;
     ag->tx_credit = 0;
     ag->relay = (relay_flow_t){0};
+    ag->stream_offsets = false;
+    ag->slot_pressure = false;
+    ag->pressure_since_ms = 0;
+    ag->candidate = NULL;
     while (ag->win_head) unlink_window_locked(ag, ag->win_head);
     while (ag->tx_wait_head) unlink_writer_locked(ag, ag->tx_wait_head);
     pthread_mutex_unlock(&ag->mu);
@@ -1252,7 +1462,8 @@ int kl_agent_run(const kl_config_t *cfg) {
         char hs[KL_REGISTRATION_MAX_BYTES + 1];
         int hs_len = snprintf(hs, sizeof(hs),
                  "{\"action\":\"%s\",\"version\":%d,"
-                 "\"channel\":\"%s\",\"hub_auth\":\"%s\",\"role\":\"%s\",\"relay_probe\":true}",
+                 "\"channel\":\"%s\",\"hub_auth\":\"%s\",\"role\":\"%s\","
+                 "\"relay_probe\":true,\"stream_offsets\":true,\"slot_pressure\":true}",
                  KL_REGISTER_ACTION, KL_PROTOCOL_VERSION,
                  ag.crypto.channel_hash, cfg->hub_auth,
                  cfg->mode == KL_MODE_SEND ? "send" : "recv");
@@ -1293,19 +1504,23 @@ int kl_agent_run(const kl_config_t *cfg) {
         ag.session_failed = false;
         ag.ws_connected = true;
         ag.peer_online = peer_online;
+        ag.stream_offsets = peer_online && msg.stream_offsets == 1;
+        ag.slot_pressure = peer_online && msg.slot_pressure == 1;
         /* Start with two batches until ACK spacing is known. */
         ag.relay = (relay_flow_t){.enabled = peer_online && msg.relay_probe == 1,
                                  .ack_gap_ms = KL_RELAY_TARGET_MS};
         pthread_cond_broadcast(&ag.peer_cv);
         pthread_mutex_unlock(&ag.mu);
 
-        KL_INFO("Connected to Hub (role=%s, peer_online=%s, relay_probe=%s)",
+        KL_INFO("Connected to Hub (role=%s, peer_online=%s, relay_probe=%s, stream_offsets=%s, slot_pressure=%s)",
                 cfg->mode == KL_MODE_SEND ? "send" : "recv",
-                peer_online ? "true" : "false", ag.relay.enabled ? "on" : "off");
+                peer_online ? "true" : "false", ag.relay.enabled ? "on" : "off",
+                ag.stream_offsets ? "on" : "off", ag.slot_pressure ? "on" : "off");
 
         int64_t last_hb_ms = kl_now_ms();
         int64_t next_hb_ms = next_heartbeat_delay_ms(hb_interval_ms);
         int64_t last_rx_ms = last_hb_ms;
+        int64_t last_partial_ms = 0;
         int64_t last_peer_ms = last_hb_ms;
         bool fatal = false;
 
@@ -1339,7 +1554,11 @@ int kl_agent_run(const kl_config_t *cfg) {
                         fatal = true;
                         break;
                     }
-                    if (r == 0) break;
+                    if (r == 0) {
+                        if (conn.rx.progressed) last_partial_ms = kl_now_ms();
+                        break;
+                    }
+                    last_partial_ms = 0;
                     last_rx_ms = kl_now_ms();
 
                     if (op == WS_OP_TEXT) {
@@ -1355,6 +1574,8 @@ int kl_agent_run(const kl_config_t *cfg) {
                             bool now_online = msg.online == 1;
                             pthread_mutex_lock(&ag.mu);
                             if (now_online && !ag.peer_online) {
+                                ag.stream_offsets = msg.stream_offsets == 1;
+                                ag.slot_pressure = msg.slot_pressure == 1;
                                 ag.relay.enabled = msg.relay_probe == 1;
                                 ag.relay.ack_gap_ms = KL_RELAY_TARGET_MS;
                             }
@@ -1362,9 +1583,12 @@ int kl_agent_run(const kl_config_t *cfg) {
                             pthread_cond_broadcast(&ag.peer_cv);
                             pthread_mutex_unlock(&ag.mu);
 
-                            KL_INFO("Remote peer is now %s", !now_online ? "OFFLINE" :
-                                    (ag.relay.enabled ? "ONLINE (tunnel ready, relay_probe=on)"
-                                                      : "ONLINE (tunnel ready, relay_probe=off)"));
+                            if (now_online)
+                                KL_INFO("Remote peer is now ONLINE (tunnel ready, relay_probe=%s, stream_offsets=%s, slot_pressure=%s)",
+                                        ag.relay.enabled ? "on" : "off", ag.stream_offsets ? "on" : "off",
+                                        ag.slot_pressure ? "on" : "off");
+                            else
+                                KL_INFO("Remote peer is now OFFLINE");
                             if (!now_online) {
                                 stream_close_all(&ag);
                                 clear_agent_queue(&ag);
@@ -1383,13 +1607,17 @@ int kl_agent_run(const kl_config_t *cfg) {
             }
 
             int64_t now_ms = kl_now_ms();
-            /* Silent blackhole / half-open TCP watchdog */
-            if (now_ms - last_rx_ms >= dead_timeout_ms) {
+            /* A slow in-flight record may hold both pongs and probe ACKs
+             * behind it. Allow bounded grace only while bytes are arriving.
+             * A trickle cannot restart either hard deadline or count as an ACK. */
+            bool partial = last_partial_ms && now_ms - last_partial_ms < dead_timeout_ms;
+            int64_t rx_timeout_ms = partial ? write_timeout_ms : dead_timeout_ms;
+            if (now_ms - last_rx_ms >= rx_timeout_ms) {
                 KL_WARN("Hub link silent for %lds (blackhole/NAT drop); forcing reconnect",
                         (long)((now_ms - last_rx_ms) / 1000));
                 break;
             }
-            if (relay_stalled(&ag.relay, now_ms, last_peer_ms, dead_timeout_ms, write_timeout_ms)) {
+            if (relay_stalled(&ag.relay, now_ms, last_peer_ms, rx_timeout_ms, write_timeout_ms)) {
                 KL_WARN("No peer probe ACK for %lds (%u outstanding), forcing reconnect",
                         (long)((now_ms - ag.relay.last_progress_ms) / 1000), ag.relay.outstanding);
                 break;

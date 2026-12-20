@@ -1068,15 +1068,22 @@ static int nb_read_some(kl_ws_conn_t *conn, uint8_t *dst, size_t need, size_t *g
     while (*got < need) {
         size_t rem = need - *got;
         if (conn->ssl) {
+            /* SSL_read can consume ciphertext and still return WANT_READ
+             * until a whole record has arrived. Readiness alone proves nothing. */
+            BIO *bio = SSL_get_rbio(conn->ssl);
+            uint64_t before = conn->rx.progressed ? 0 : BIO_number_read(bio);
             ERR_clear_error();
             int n = SSL_read(conn->ssl, dst + *got, (int)rem);
             if (n > 0) {
+                conn->rx.progressed = true;
                 *got += (size_t)n;
                 conn->rx.want_read = false;
                 conn->rx.want_write = false;
                 continue;
             }
             int err = SSL_get_error(conn->ssl, n);
+            if (!conn->rx.progressed && BIO_number_read(bio) != before)
+                conn->rx.progressed = true;
             if (err == SSL_ERROR_WANT_READ) {
                 conn->rx.want_read = true;
                 conn->rx.want_write = false;
@@ -1092,6 +1099,7 @@ static int nb_read_some(kl_ws_conn_t *conn, uint8_t *dst, size_t need, size_t *g
         } else {
             ssize_t n = recv(conn->fd, dst + *got, rem, 0);
             if (n > 0) {
+                conn->rx.progressed = true;
                 *got += (size_t)n;
                 conn->rx.want_read = false;
                 conn->rx.want_write = false;
@@ -1114,6 +1122,7 @@ int kl_ws_nb_recv(kl_ws_conn_t *conn, uint8_t *opcode_out,
                   const uint8_t **data_out, size_t *len_out) {
     if (!conn) return -1;
     kl_ws_rx_t *rx = &conn->rx;
+    rx->progressed = false;
     if (!rx->msg_buf) {
         rx->msg_buf = malloc(KL_MAX_WS_FRAME + 1);
         if (!rx->msg_buf) return -1;

@@ -100,6 +100,11 @@ def handle(c):
                         for i in range(192):
                             c.sendall(bytes([(i * 31 + 7) & 0xFF]) * 65536)
                     return
+                if command == b"blocked-sink":
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                    c.sendall(b"OK")
+                    time.sleep(40)
+                    return
                 if command == b"slow-sink":
                     import hashlib
                     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -359,12 +364,13 @@ openssl req -x509 -newkey rsa:2048 -keyout "$TMPDIR/key.pem" -out "$TMPDIR/cert.
 TLS_HUB_PID=$!
 wait_log "$TLS_HUB_PID" "$TMPDIR/hub_tls.log" "Hub listening"
 
-KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" recv -u wss://127.0.0.1:19443/wss/stream -l 127.0.0.1:19422 >"$TMPDIR/recv_tls.log" 2>&1 &
+KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" recv -u wss://127.0.0.1:19443/wss/stream -l 127.0.0.1:19422 -v --full-stall 2 >"$TMPDIR/recv_tls.log" 2>&1 &
 TLS_RECV_PID=$!
-KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" send -u wss://127.0.0.1:19443/wss/stream -t 127.0.0.1:19222 >"$TMPDIR/send_tls.log" 2>&1 &
+KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" "$BIN" send -u wss://127.0.0.1:19443/wss/stream -t 127.0.0.1:19222 -v --full-stall 2 >"$TMPDIR/send_tls.log" 2>&1 &
 TLS_SEND_PID=$!
 wait_log "$TLS_SEND_PID" "$TMPDIR/send_tls.log" "Connected to Hub"
 wait_tunnel 19422
+python3 tests/test_capacity.py 19422 "$TMPDIR/recv_tls.log" "$TMPDIR/send_tls.log"
 
 python3 -c '
 import socket

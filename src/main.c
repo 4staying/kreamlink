@@ -45,11 +45,12 @@ static void print_usage(const char *prog) {
         "      --heartbeat <sec>     Heartbeat interval in seconds (default: 15)\n"
         "      --wait-peer <ms>      Receiver wait timeout when sender offline (default: 5000)\n"
         "      --padding <bytes>     Max random padding bytes 0..1024 (default: 384)\n"
-        "      --local-stall <sec>   Optional local write-stall reset timeout (default: 0 = off)\n"
+        "      --local-stall <sec>   Local write timeout at any load (default: 0 = off)\n"
+        "      --full-stall <sec>    Reclaim a blocked stream after a full-pool refusal (default: %d, 0 = off)\n"
         "  -v, --verbose             Enable debug logging\n"
         "  -V, --version             Show program and protocol versions\n"
         "  -h, -H, --help            Show this help message\n",
-        KL_PROTOCOL_VERSION, prog, prog, prog, prog);
+        KL_PROTOCOL_VERSION, prog, prog, prog, prog, KL_DEFAULT_FULL_STALL_SEC);
 }
 
 int main(int argc, char **argv) {
@@ -86,7 +87,8 @@ int main(int argc, char **argv) {
         OPT_HEARTBEAT,
         OPT_WAIT_PEER,
         OPT_PADDING,
-        OPT_LOCAL_STALL
+        OPT_LOCAL_STALL,
+        OPT_FULL_STALL
     };
 
     static struct option long_opts[] = {
@@ -106,6 +108,7 @@ int main(int argc, char **argv) {
         {"wait-peer",   required_argument, NULL, OPT_WAIT_PEER},
         {"padding",     required_argument, NULL, OPT_PADDING},
         {"local-stall", required_argument, NULL, OPT_LOCAL_STALL},
+        {"full-stall",  required_argument, NULL, OPT_FULL_STALL},
         {"verbose",     no_argument,       NULL, 'v'},
         {"version",     no_argument,       NULL, 'V'},
         {"help",        no_argument,       NULL, 'h'},
@@ -167,6 +170,9 @@ int main(int argc, char **argv) {
                 break;
             case OPT_LOCAL_STALL:
                 if (kl_parse_int(optarg, 0, INT_MAX / 1000, &cfg.local_stall_sec) != 0) goto invalid_option;
+                break;
+            case OPT_FULL_STALL:
+                if (kl_parse_int(optarg, 0, INT_MAX / 1000, &cfg.full_stall_sec) != 0) goto invalid_option;
                 break;
             case 'v':
                 cfg.log_level = KL_LOG_DEBUG;

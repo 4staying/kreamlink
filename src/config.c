@@ -21,6 +21,7 @@ void kl_config_init(kl_config_t *cfg) {
     cfg->heartbeat_sec = 15;
     cfg->wait_peer_ms = 5000;
     cfg->padding_max = 384;
+    cfg->full_stall_sec = KL_DEFAULT_FULL_STALL_SEC;
 }
 
 static char *trim(char *s) {
@@ -188,6 +189,8 @@ static int set_scalar(kl_config_t *cfg, const char *key, const char *val) {
         return kl_parse_int(val, 0, KL_MAX_PADDING, &cfg->padding_max);
     } else if (!strcmp(key, "local_stall_sec")) {
         return kl_parse_int(val, 0, INT_MAX / 1000, &cfg->local_stall_sec);
+    } else if (!strcmp(key, "full_stall_sec")) {
+        return kl_parse_int(val, 0, INT_MAX / 1000, &cfg->full_stall_sec);
     } else if (!strcmp(key, "log_level")) {
         if (!strcmp(val, "debug")) cfg->log_level = KL_LOG_DEBUG;
         else if (!strcmp(val, "info")) cfg->log_level = KL_LOG_INFO;
