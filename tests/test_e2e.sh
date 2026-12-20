@@ -90,11 +90,15 @@ def handle(c):
                         chunk = c.recv(65536)
                         if not chunk: return
                         c.sendall(chunk)
-                if command == b"slow-source":
+                if command in (b"slow-source", b"large-source"):
                     c.sendall(b"OK")
                     if c.recv(1) != b"G": return
-                    for i in range(192):
-                        c.sendall(bytes([(i * 31 + 7) & 0xFF]) * 65536)
+                    if command == b"large-source":
+                        for i in range(16640):  # 1040 MiB
+                            c.sendall(i.to_bytes(4, "big") * 16384)
+                    else:
+                        for i in range(192):
+                            c.sendall(bytes([(i * 31 + 7) & 0xFF]) * 65536)
                     return
                 if command == b"slow-sink":
                     import hashlib
@@ -413,6 +417,9 @@ with socket.create_connection(("127.0.0.1", 19422), timeout=5) as s:
     assert saw_rst, "Mid-stream shutdown ended with silent EOF instead of TCP RST"
 PYSTOP
 wait "$TLS_RECV_PID"
+# Replace only the Receiver. Retain the same Hub and Sender across both tests.
+KREAMLINK_CHANNEL=tls-secret SSL_CERT_FILE="$TMPDIR/cert.pem" \
+    python3 tests/test_relay.py "$BIN" "$TLS_SEND_PID" "$TMPDIR/relay.log"
 kill "$TLS_SEND_PID" "$TLS_HUB_PID"
 wait "$TLS_SEND_PID"
 wait "$TLS_HUB_PID"

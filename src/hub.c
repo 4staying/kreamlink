@@ -42,6 +42,7 @@ typedef struct hub_client {
     size_t q_bytes;
     char channel_hash[KL_CHAN_HASH_HEX_LEN + 1];
     bool is_sender;
+    bool supports_relay_probe;
     const kl_config_t *cfg;
     SSL_CTX *tls_ctx;
     int client_fd;
@@ -218,7 +219,7 @@ static void relay_frame(hub_client_t *self, const uint8_t *buf, size_t len) {
     pthread_mutex_unlock(&g_hub_mu);
 }
 
-static bool register_client(hub_client_t *c, bool *peer_online_out) {
+static bool register_client(hub_client_t *c, bool *peer_online_out, bool *relay_probe_out) {
     pthread_mutex_lock(&g_hub_mu);
     hub_channel_t *ch = find_or_create_channel_locked(c->channel_hash);
     if (!ch) {
@@ -236,7 +237,10 @@ static bool register_client(hub_client_t *c, bool *peer_online_out) {
     }
     *slot = c;
     *peer_online_out = *other != NULL;
-    if (*other) client_enqueue_text(*other, "{\"type\":\"peer\",\"online\":true}");
+    *relay_probe_out = *other && c->supports_relay_probe && (*other)->supports_relay_probe;
+    if (*other) client_enqueue_text(*other, *relay_probe_out
+            ? "{\"type\":\"peer\",\"online\":true,\"relay_probe\":true}"
+            : "{\"type\":\"peer\",\"online\":true}");
     pthread_mutex_unlock(&g_hub_mu);
     return true;
 }
@@ -375,19 +379,21 @@ static void serve_client(hub_client_t *c) {
     }
 
     c->is_sender = (strcmp(msg.role, "send") == 0);
+    c->supports_relay_probe = msg.relay_probe == 1;
     memcpy(c->channel_hash, chan, KL_CHAN_HASH_HEX_LEN);
     c->channel_hash[KL_CHAN_HASH_HEX_LEN] = '\0';
 
-    bool peer_online = false;
+    bool peer_online = false, relay_probe = false;
     char sess[33];
-    if (kl_random_hex(sess, 16) != 0 || !register_client(c, &peer_online)) {
+    if (kl_random_hex(sess, 16) != 0 || !register_client(c, &peer_online, &relay_probe)) {
         kl_ws_close(&c->conn);
         return;
     }
     char reply[256];
     snprintf(reply, sizeof(reply),
-             "{\"status\":\"ok\",\"version\":%d,\"authenticated\":true,\"session\":\"%s\",\"peer_online\":%s}",
-             KL_PROTOCOL_VERSION, sess, peer_online ? "true" : "false");
+             "{\"status\":\"ok\",\"version\":%d,\"authenticated\":true,\"session\":\"%s\",\"peer_online\":%s%s}",
+             KL_PROTOCOL_VERSION, sess, peer_online ? "true" : "false",
+             relay_probe ? ",\"relay_probe\":true" : "");
     if (kl_ws_send_text(&c->conn, reply) != 0) {
         unregister_client(c);
         kl_ws_close(&c->conn);
